@@ -78,6 +78,18 @@ export const CONFIG_SCHEMA: JsonSchema = {
   },
 }
 
+type DiceErrorCode = 'SYNTAX' | 'LIMIT' | 'MATH' | 'NOT_FOUND'
+
+export class DiceError extends Error {
+  readonly code: DiceErrorCode
+
+  constructor(code: DiceErrorCode, message: string) {
+    super(message)
+    this.name = 'DiceError'
+    this.code = code
+  }
+}
+
 export const DEFAULT_CARD_NAME = '默认'
 
 export type SheetAttrs = Record<string, number>
@@ -111,18 +123,32 @@ export interface GroupSettings {
   updatedAt: number
 }
 
-export type ScopeActor = Pick<Session, 'scene' | 'userId' | 'targetId'>
+type ScopeActor = Pick<Session, 'scene' | 'userId' | 'targetId'>
+
+export const FULLWIDTH_OPS: Readonly<Record<string, string>> = {
+  '＋': '+',
+  '－': '-',
+  '＊': '*',
+  '×': '*',
+  '／': '/',
+  '÷': '/',
+  '（': '(',
+  '）': ')',
+  '＃': '#',
+  '％': '%',
+  '：': ':',
+}
+
+export function normalizeOps(text: string): string {
+  return text.replace(/[＋－＊×／÷（）＃％：]/g, (ch) => FULLWIDTH_OPS[ch]!)
+}
 
 export function getScopeId(actor: ScopeActor): string {
   return actor.scene === 'c2c' ? `c2c:${actor.userId}` : `${actor.scene}:${actor.targetId}`
 }
 
 export function fallbackDisplayName(session: Pick<Session, 'groupNickname' | 'userName'>): string {
-  const groupNick = session.groupNickname?.trim()
-  if (groupNick) return groupNick
-  const userName = session.userName?.trim()
-  if (userName) return userName
-  return '调查员'
+  return session.groupNickname?.trim() || session.userName?.trim() || '调查员'
 }
 
 export function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -132,19 +158,10 @@ export function clampInt(value: unknown, fallback: number, min: number, max: num
 }
 
 export function normalizeCocRule(value: unknown, fallback: CocHouseRule = 0): CocHouseRule {
-  const n = clampInt(value, fallback, 0, 5)
-  return n as CocHouseRule
+  return clampInt(value, fallback, 0, 5) as CocHouseRule
 }
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
-
-export function validateCardName(name: string): string | null {
-  const trimmed = name.trim()
-  if (!trimmed) return '角色卡名称不能为空。'
-  if ([...trimmed].length > 24) return '角色卡名称不能超过 24 个字符。'
-  if (CONTROL_CHAR_RE.test(trimmed)) return '角色卡名称不能包含控制字符或换行符。'
-  return null
-}
 
 export function validateDisplayLabel(label: string, kind: string, maxLen: number): string | null {
   const trimmed = label.trim()
@@ -153,3 +170,5 @@ export function validateDisplayLabel(label: string, kind: string, maxLen: number
   if (CONTROL_CHAR_RE.test(trimmed)) return `${kind}不能包含控制字符或换行符。`
   return null
 }
+
+export const validateCardName = (name: string): string | null => validateDisplayLabel(name, '角色卡名称', 24)

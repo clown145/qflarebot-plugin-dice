@@ -1,23 +1,16 @@
 import {
   cryptoRandomInt,
-  DiceError,
   evaluateStrictExpression,
   rollBonusPenalty,
   validateExpressionSyntax,
   type DiceLimits,
   type RandomIntFn,
 } from './dice.js'
-import type { CocHouseRule, SheetAttrs } from './types.js'
+import { DiceError, normalizeOps, type CocHouseRule, type SheetAttrs } from './types.js'
 
-export type CocSuccessLevel =
-  | '大成功'
-  | '极难成功'
-  | '困难成功'
-  | '普通成功'
-  | '失败'
-  | '大失败'
+export type CocSuccessLevel = '大成功' | '极难成功' | '困难成功' | '普通成功' | '失败' | '大失败'
 
-export interface CocRuleInfo {
+interface CocRuleInfo {
   id: CocHouseRule
   name: string
   summary: string
@@ -32,7 +25,10 @@ export const COC_RULES: Record<CocHouseRule, CocRuleInfo> = {
   5: { id: 5, name: '规则 5', summary: '1-2 大成功；96-100 大失败' },
 }
 
-export const MAX_EXPLICIT_TARGET = 1000
+const MAX_EXPLICIT_TARGET = 1000
+const SKILL_NAME_PART = '[\\u4e00-\\u9fa5a-zA-Z_]+(?:\\s+[\\u4e00-\\u9fa5a-zA-Z_]+)*'
+const SKILL_AND_VALUE_RE = new RegExp(`^(${SKILL_NAME_PART})(?:\\s*(\\d+))?$`)
+const SKILL_MID_MOD_RE = new RegExp(`^(${SKILL_NAME_PART})\\s*([+-])\\s*(\\d+)\\s+(\\d+)$`)
 
 const CANONICAL_ALIASES: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['力量', ['力量', 'str', 'strength']],
@@ -67,27 +63,12 @@ const CANONICAL_ALIASES: ReadonlyArray<readonly [string, readonly string[]]> = [
 ]
 
 export const CORE_STAT_ORDER: readonly string[] = [
-  '力量',
-  '体质',
-  '体型',
-  '敏捷',
-  '外貌',
-  '智力',
-  '意志',
-  '教育',
-  '幸运',
-  '理智',
-  '生命',
-  '魔法',
-  '信用',
-  '克苏鲁神话',
+  '力量', '体质', '体型', '敏捷', '外貌', '智力', '意志', '教育', '幸运', '理智', '生命', '魔法', '信用', '克苏鲁神话',
 ]
 
 const ALIAS_MAP = new Map<string, string>()
 for (const [canonical, aliases] of CANONICAL_ALIASES) {
-  for (const alias of aliases) {
-    ALIAS_MAP.set(alias.toLowerCase(), canonical)
-  }
+  for (const alias of aliases) ALIAS_MAP.set(alias.toLowerCase(), canonical)
 }
 
 /** 将中文/英文属性与技能别名统一映射为规范键名（兼容多词英文如 spot hidden） */
@@ -96,7 +77,6 @@ export function normalizeAttrName(raw: string): string {
   if (!cleaned) return ''
   const hit = ALIAS_MAP.get(cleaned.toLowerCase())
   if (hit) return hit
-  // 纯 ASCII 统一转小写以消除大小写差异；中文及混合名保留原文
   return /^[a-zA-Z0-9_-]+$/.test(cleaned) ? cleaned.toLowerCase() : cleaned
 }
 
@@ -116,7 +96,7 @@ export function lookupSheetAttr(attrs: SheetAttrs, rawName: string): { key: stri
   return null
 }
 
-export interface CocJudgment {
+interface CocJudgment {
   level: CocSuccessLevel
   success: boolean
   isCritical: boolean
@@ -125,51 +105,23 @@ export interface CocJudgment {
 
 /** 根据 COC 7 版 0~5 号房规判定成功等级 */
 export function judgeCoc7(roll: number, target: number, rule: CocHouseRule): CocJudgment {
-  let isCritical = false
-  let isFumble = false
+  const isCritical =
+    rule === 0 || rule === 1
+      ? roll === 1
+      : rule === 2
+        ? roll >= 1 && roll <= 5 && roll <= target
+        : rule === 3
+          ? roll >= 1 && roll <= 5
+          : rule === 4
+            ? roll >= 1 && roll <= 5 && roll <= Math.floor(target / 10)
+            : roll >= 1 && roll <= 2
+  const isFumble = rule === 0 && target >= 50 ? roll === 100 : roll >= 96
 
-  switch (rule) {
-    case 0:
-      isCritical = roll === 1
-      isFumble = target < 50 ? roll >= 96 : roll === 100
-      break
-    case 1:
-      isCritical = roll === 1
-      isFumble = roll >= 96
-      break
-    case 2:
-      isCritical = roll >= 1 && roll <= 5 && roll <= target
-      isFumble = roll >= 96
-      break
-    case 3:
-      isCritical = roll >= 1 && roll <= 5
-      isFumble = roll >= 96
-      break
-    case 4:
-      isCritical = roll >= 1 && roll <= 5 && roll <= Math.floor(target / 10)
-      isFumble = roll >= 96
-      break
-    case 5:
-      isCritical = roll >= 1 && roll <= 2
-      isFumble = roll >= 96
-      break
-  }
-
-  if (isCritical) {
-    return { level: '大成功', success: true, isCritical: true, isFumble: false }
-  }
-  if (isFumble) {
-    return { level: '大失败', success: false, isCritical: false, isFumble: true }
-  }
-  if (target > 0 && roll <= Math.floor(target / 5)) {
-    return { level: '极难成功', success: true, isCritical: false, isFumble: false }
-  }
-  if (target > 0 && roll <= Math.floor(target / 2)) {
-    return { level: '困难成功', success: true, isCritical: false, isFumble: false }
-  }
-  if (roll <= target) {
-    return { level: '普通成功', success: true, isCritical: false, isFumble: false }
-  }
+  if (isCritical) return { level: '大成功', success: true, isCritical: true, isFumble: false }
+  if (isFumble) return { level: '大失败', success: false, isCritical: false, isFumble: true }
+  if (target > 0 && roll <= Math.floor(target / 5)) return { level: '极难成功', success: true, isCritical: false, isFumble: false }
+  if (target > 0 && roll <= Math.floor(target / 2)) return { level: '困难成功', success: true, isCritical: false, isFumble: false }
+  if (roll <= target) return { level: '普通成功', success: true, isCritical: false, isFumble: false }
   return { level: '失败', success: false, isCritical: false, isFumble: false }
 }
 
@@ -181,7 +133,16 @@ function parseBoundedInt(raw: string, label: string, max = MAX_EXPLICIT_TARGET):
   return num
 }
 
-export interface ParsedCheckQuery {
+/** 共享的非重叠技能名 + 可选数值解析（供 .ra 与 .en 共用，杜绝 ReDoS 与正则复制） */
+export function parseSkillAndValue(raw: string, valueLabel: string): { skillName: string; value?: number } | null {
+  const m = SKILL_AND_VALUE_RE.exec(raw)
+  if (!m) return null
+  const skillName = m[1]!.trim()
+  const value = m[2] !== undefined ? parseBoundedInt(m[2], valueLabel) : undefined
+  return value !== undefined ? { skillName, value } : { skillName }
+}
+
+interface ParsedCheckQuery {
   bonusPenalty?: { mode: 'b' | 'p'; count: number }
   skillName?: string
   modifier: number
@@ -190,107 +151,84 @@ export interface ParsedCheckQuery {
 
 /**
  * 解析 .ra / .rc 参数：
- * 支持：
- * - `[b[N]|p[N]] <技能名或数值> [临时目标值]`（含 `b60` / `p50` 紧凑写法、多词英文别名如 `spot hidden`）
- * - `<技能名>[+-调整值]` 与 `<技能名> <目标值>[+-调整值]`（如 `力量+10`、`侦查 60+10`）
+ * 1. 提取可选奖励/惩罚骰前缀（b/p、b2/p3、b侦查、b60/p50），拦截孤立 b/b2/b5；
+ * 2. 提取可选调整值与技能名/目标值（支持 `力量+10`、`侦查 60+10`、`力量60+10`、`侦查+10 60`、`spot hidden 60+10`）。
  */
 export function parseCheckQuery(rawArgText: string): ParsedCheckQuery {
-  let rest = rawArgText.trim()
+  let rest = normalizeOps(rawArgText).trim()
   if (!rest) {
     throw new DiceError('SYNTAX', '请指定技能名或目标值，例如：.ra 侦查、.ra 侦查 60、.ra b 侦查、.ra 力量+10')
   }
-  if (rest.length > 200) {
-    throw new DiceError('LIMIT', '检定参数过长（最多 200 字符）')
-  }
+  if (rest.length > 200) throw new DiceError('LIMIT', '检定参数过长（最多 200 字符）')
 
   let bonusPenalty: { mode: 'b' | 'p'; count: number } | undefined
 
-  // 0. 单独的 b / b1~b3 / p / p1~p3 或单数字超限 b0 / b4~b9，不得落入「技能名 b + 目标值」误解析
   const bpBare = /^([bp])(\d)?$/i.exec(rest)
   if (bpBare) {
-    if (bpBare[2] !== undefined) {
-      const n = Number(bpBare[2])
-      if (n < 1 || n > 3) {
-        throw new DiceError('LIMIT', `奖励/惩罚骰数量必须在 1~3 之间；若要对个位数目标值投奖惩骰请加空格，例如：.ra ${bpBare[1]!.toLowerCase()} ${n}`)
-      }
+    if (bpBare[2] !== undefined && (Number(bpBare[2]) < 1 || Number(bpBare[2]) > 3)) {
+      throw new DiceError(
+        'LIMIT',
+        `奖励/惩罚骰数量必须在 1~3 之间；若要对个位数目标值投奖惩骰请加空格，例如：.ra ${bpBare[1]!.toLowerCase()} ${bpBare[2]}`,
+      )
     }
     throw new DiceError('SYNTAX', '奖励/惩罚骰后缺少技能名或目标值，例如：.ra b 侦查 或 .ra b60')
   }
 
-  // 1. 显式分隔或紧贴中文的奖惩骰前缀：b / b2 / p / p3 后接空白或汉字（不误吞 brawl / pow）
-  const bpSepMatch = /^([bp])(\d*)(?:\s+|(?=[\u4e00-\u9fa5]))/i.exec(rest)
-  if (bpSepMatch) {
-    const mode = bpSepMatch[1]!.toLowerCase() as 'b' | 'p'
-    const count = bpSepMatch[2] ? Number(bpSepMatch[2]) : 1
+  const bpSep = /^([bp])(\d*)(?:\s+|(?=[\u4e00-\u9fa5]))/i.exec(rest)
+  if (bpSep) {
+    const count = bpSep[2] ? Number(bpSep[2]) : 1
     if (!Number.isInteger(count) || count < 1 || count > 3) {
       throw new DiceError('LIMIT', '奖励/惩罚骰数量必须在 1~3 之间')
     }
-    bonusPenalty = { mode, count }
-    rest = rest.slice(bpSepMatch[0].length).trim()
-    if (!rest) {
-      throw new DiceError('SYNTAX', '奖励/惩罚骰后缺少技能名或目标值，例如：.ra b 侦查')
-    }
+    bonusPenalty = { mode: bpSep[1]!.toLowerCase() as 'b' | 'p', count }
+    rest = rest.slice(bpSep[0].length).trim()
   } else {
-    // 2. 紧凑数字目标写法：b60 / p50 / b60+10 / p100-20（至少两位数字，视为 1 枚奖/惩骰 + 目标值）
-    const bpCompactNum = /^([bp])(\d{2,}(?:\s*[+＋\-－]\s*\d+)?)$/i.exec(rest)
-    if (bpCompactNum) {
-      bonusPenalty = { mode: bpCompactNum[1]!.toLowerCase() as 'b' | 'p', count: 1 }
-      rest = bpCompactNum[2]!.trim()
+    const bpCompact = /^([bp])(\d{2,}(?:\s*[+-]\s*\d+)?)$/i.exec(rest)
+    if (bpCompact) {
+      bonusPenalty = { mode: bpCompact[1]!.toLowerCase() as 'b' | 'p', count: 1 }
+      rest = bpCompact[2]!.trim()
     }
   }
 
-  // 情况 1：纯数字或数字±调整值（如 `70`、`70+10`、`65-15`）
-  const numOnly = /^(\d+)(?:\s*([+＋\-－])\s*(\d+))?$/.exec(rest)
-  if (numOnly) {
-    const base = parseBoundedInt(numOnly[1]!, '检定目标值')
-    const modAbs = numOnly[3] ? parseBoundedInt(numOnly[3], '检定调整值') : 0
-    const mod = numOnly[2] ? (numOnly[2] === '-' || numOnly[2] === '－' ? -modAbs : modAbs) : 0
+  // 情况 A：中置调整值（如 `侦查+10 60`）
+  const midMod = SKILL_MID_MOD_RE.exec(rest)
+  if (midMod) {
+    const modAbs = parseBoundedInt(midMod[3]!, '检定调整值')
     return {
       ...(bonusPenalty ? { bonusPenalty } : {}),
-      modifier: mod,
-      explicitTarget: base,
+      skillName: midMod[1]!.trim(),
+      modifier: midMod[2] === '-' ? -modAbs : modAbs,
+      explicitTarget: parseBoundedInt(midMod[4]!, '检定目标值'),
     }
   }
 
-  // 情况 2：技能名 + 空格 + 目标值 + 可选 ±调整值（严格不重叠词组，避免回溯 ReDoS）
-  const skillSpacedTarget =
-    /^([\u4e00-\u9fa5a-zA-Z_]+(?:\s+[\u4e00-\u9fa5a-zA-Z_]+)*)\s+(\d+)(?:\s*([+＋\-－])\s*(\d+))?$/.exec(rest)
-  if (skillSpacedTarget) {
-    const skillName = skillSpacedTarget[1]!.trim()
-    const explicitTarget = parseBoundedInt(skillSpacedTarget[2]!, '检定目标值')
-    const modAbs = skillSpacedTarget[4] ? parseBoundedInt(skillSpacedTarget[4], '检定调整值') : 0
-    const modifier = skillSpacedTarget[3]
-      ? skillSpacedTarget[3] === '-' || skillSpacedTarget[3] === '－'
-        ? -modAbs
-        : modAbs
-      : 0
+  // 情况 B：先剥离可选尾置 ±调整值，再统一解析纯数字或技能[+目标值]
+  let modifier = 0
+  let core = rest
+  const trailMod = /([+-])\s*(\d+)$/.exec(rest)
+  if (trailMod) {
+    const modAbs = parseBoundedInt(trailMod[2]!, '检定调整值')
+    modifier = trailMod[1] === '-' ? -modAbs : modAbs
+    core = rest.slice(0, trailMod.index).trim()
+  }
+
+  if (/^\d+$/.test(core)) {
     return {
       ...(bonusPenalty ? { bonusPenalty } : {}),
-      skillName,
       modifier,
-      explicitTarget,
+      explicitTarget: parseBoundedInt(core, '检定目标值'),
     }
   }
 
-  // 情况 3：技能名 + 可选 ±调整值 + 可选紧贴或空格目标值（严格不重叠词组，避免回溯 ReDoS）
-  const skillMatch =
-    /^([\u4e00-\u9fa5a-zA-Z_]+(?:\s+[\u4e00-\u9fa5a-zA-Z_]+)*)(?:\s*([+＋\-－])\s*(\d+))?(?:\s+(\d+)|(\d+))?$/.exec(rest)
-  if (!skillMatch) {
+  const parsedSkill = core ? parseSkillAndValue(core, '检定目标值') : null
+  if (!parsedSkill) {
     throw new DiceError('SYNTAX', `无法解析检定参数「${rawArgText.trim()}」，示例：.ra 侦查、.ra 侦查 60、.ra b 力量+10`)
   }
-
-  const skillName = skillMatch[1]!.trim()
-  const modSign = skillMatch[2]
-  const modVal = skillMatch[3] ? parseBoundedInt(skillMatch[3], '检定调整值') : 0
-  const modifier = modSign ? (modSign === '-' || modSign === '－' ? -modVal : modVal) : 0
-  const explicitStr = skillMatch[4] ?? skillMatch[5]
-  const explicitTarget = explicitStr !== undefined ? parseBoundedInt(explicitStr, '检定目标值') : undefined
-
   return {
     ...(bonusPenalty ? { bonusPenalty } : {}),
-    skillName,
+    skillName: parsedSkill.skillName,
     modifier,
-    ...(explicitTarget !== undefined ? { explicitTarget } : {}),
+    ...(parsedSkill.value !== undefined ? { explicitTarget: parsedSkill.value } : {}),
   }
 }
 
@@ -330,7 +268,6 @@ export function executeCocCheck(params: {
     detail = `1d100=${roll}`
   }
 
-  const judgment = judgeCoc7(roll, target, params.rule)
   return {
     skillLabel: params.skillLabel,
     canonicalSkill: params.canonicalSkill,
@@ -340,7 +277,7 @@ export function executeCocCheck(params: {
     roll,
     detail,
     rule: params.rule,
-    judgment,
+    judgment: judgeCoc7(roll, target, params.rule),
   }
 }
 
@@ -352,15 +289,13 @@ export function formatCocCheckReply(actorName: string, res: CocCheckExecution): 
   return `🎲 ${actorName} 进行「${res.skillLabel}」检定：${res.detail} / ${targetDesc} → 【${res.judgment.level}】`
 }
 
-export interface SanCheckParsed {
+export function parseSanCheckArgs(rawArgText: string): {
   successExpr: string
   failureExpr: string
   explicitSan?: number
-}
-
-export function parseSanCheckArgs(rawArgText: string): SanCheckParsed {
-  const trimmed = rawArgText.trim()
-  const match = /^([^\s/／]+)\s*[/／]\s*([^\s]+)(?:\s+(\d+))?$/.exec(trimmed)
+} {
+  const trimmed = normalizeOps(rawArgText).trim()
+  const match = /^([^\s/]+)\s*\/\s*([^\s]+)(?:\s+(\d+))?$/.exec(trimmed)
   if (!match) {
     throw new DiceError('SYNTAX', '理智检定格式：.sc <成功损失>/<失败损失> [当前SAN]，例如：.sc 1/1d6 或 .sc 0/1d10 65')
   }
@@ -372,7 +307,7 @@ export function parseSanCheckArgs(rawArgText: string): SanCheckParsed {
   }
 }
 
-export interface SanCheckResult {
+interface SanCheckResult {
   roll: number
   success: boolean
   initialSan: number
@@ -391,7 +326,6 @@ export function executeSanCheck(params: {
   limits: DiceLimits
   rng?: RandomIntFn
 }): SanCheckResult {
-  // 预先校验成功与失败两条分支的表达式语法与预算，避免成功时掩盖失败分支错误
   validateExpressionSyntax(params.successExpr, params.limits)
   validateExpressionSyntax(params.failureExpr, params.limits)
 
@@ -399,8 +333,7 @@ export function executeSanCheck(params: {
   const initialSan = Math.max(0, Math.trunc(params.currentSan))
   const roll = rng(1, 100)
   const success = roll <= initialSan
-  const chosenExpr = success ? params.successExpr : params.failureExpr
-  const evaluated = evaluateStrictExpression(chosenExpr, params.limits, rng)
+  const evaluated = evaluateStrictExpression(success ? params.successExpr : params.failureExpr, params.limits, rng)
   const loss = Math.max(0, evaluated.total)
   const newSan = Math.max(0, initialSan - loss)
 
@@ -427,43 +360,24 @@ export function formatSanCheckReply(actorName: string, res: SanCheckResult, sync
     `🧠 ${actorName} 进行理智检定：1d100=${res.roll} / ${res.initialSan} → 【${outcome}】`,
     `理智损失：${lossText}，当前理智：${res.initialSan} → ${res.newSan}${syncedToCard ? '（已同步至角色卡）' : ''}`,
   ]
-  if (res.zeroSanMadness) {
-    lines.push('⚠️ 理智归零！已陷入永久/不定性疯狂状态！')
-  } else if (res.temporaryMadness) {
-    lines.push('⚠️ 单次理智损失 ≥ 5，触发临时疯狂判定（灵感检定成功请使用 .ti 抽取即时症状）！')
-  }
+  if (res.zeroSanMadness) lines.push('⚠️ 理智归零！已陷入永久/不定性疯狂状态！')
+  else if (res.temporaryMadness) lines.push('⚠️ 单次理智损失 ≥ 5，触发临时疯狂判定（灵感检定成功请使用 .ti 抽取即时症状）！')
   return lines.join('\n')
-}
-
-export interface GrowthCheckResult {
-  skillLabel: string
-  roll: number
-  currentVal: number
-  succeeded: boolean
-  gain: number
-  newVal: number
 }
 
 export function executeSkillGrowth(params: {
   skillLabel: string
   currentVal: number
   rng?: RandomIntFn
-}): GrowthCheckResult {
+}): { skillLabel: string; roll: number; currentVal: number; succeeded: boolean; gain: number; newVal: number } {
   const rng = params.rng ?? cryptoRandomInt
   const roll = rng(1, 100)
   const succeeded = roll > params.currentVal || roll >= 96
   const gain = succeeded ? rng(1, 10) : 0
-  return {
-    skillLabel: params.skillLabel,
-    roll,
-    currentVal: params.currentVal,
-    succeeded,
-    gain,
-    newVal: params.currentVal + gain,
-  }
+  return { skillLabel: params.skillLabel, roll, currentVal: params.currentVal, succeeded, gain, newVal: params.currentVal + gain }
 }
 
-export const TEMP_INSANITY_TABLE: readonly string[] = [
+const TEMP_INSANITY_TABLE: readonly string[] = [
   '失忆：调查员只记得最后身处的安全地点，对之后发生的一切毫无记忆。',
   '假性残疾：调查员陷入心理性的失明、失聪或躯体缺失感。',
   '暴力倾向：红色雾气笼罩调查员，对周围的敌人与友方展开无差别攻击。',
@@ -476,7 +390,7 @@ export const TEMP_INSANITY_TABLE: readonly string[] = [
   '躁狂：调查员获得一项新的躁狂症，并立刻沉迷于对应的强迫行为。',
 ]
 
-export const SUMMARY_INSANITY_TABLE: readonly string[] = [
+const SUMMARY_INSANITY_TABLE: readonly string[] = [
   '失忆：回过神来，调查员发现自己身处陌生之地，且忘记了自己是谁。',
   '被窃：清醒后发现随身财物被洗劫一空（未受身体伤害；珍视之物可做幸运检定）。',
   '遍体鳞伤：清醒后发现浑身淤青与擦伤，生命值降至疯狂前的一半（不造成重伤）。',
@@ -491,17 +405,15 @@ export const SUMMARY_INSANITY_TABLE: readonly string[] = [
 
 export function rollTempInsanity(rng: RandomIntFn = cryptoRandomInt): { index: number; symptom: string; rounds: number } {
   const index = rng(1, 10)
-  const rounds = rng(1, 10)
-  return { index, symptom: TEMP_INSANITY_TABLE[index - 1]!, rounds }
+  return { index, symptom: TEMP_INSANITY_TABLE[index - 1]!, rounds: rng(1, 10) }
 }
 
 export function rollSummaryInsanity(rng: RandomIntFn = cryptoRandomInt): { index: number; symptom: string; hours: number } {
   const index = rng(1, 10)
-  const hours = rng(1, 10)
-  return { index, symptom: SUMMARY_INSANITY_TABLE[index - 1]!, hours }
+  return { index, symptom: SUMMARY_INSANITY_TABLE[index - 1]!, hours: rng(1, 10) }
 }
 
-export interface CocInvestigator {
+interface CocInvestigator {
   str: number
   con: number
   siz: number
@@ -546,33 +458,18 @@ export function generateCocInvestigator(rng: RandomIntFn = cryptoRandomInt): Coc
   const pow = rollSum(3, 6, rng) * 5
   const edu = (rollSum(2, 6, rng) + 6) * 5
   const luk = rollSum(3, 6, rng) * 5
-
-  const hp = Math.floor((con + siz) / 10)
-  const mp = Math.floor(pow / 5)
-  const san = pow
   const { db, build } = calcDbAndBuild(str + siz)
-  const mov = dex < siz && str < siz ? 7 : dex > siz && str > siz ? 9 : 8
   const totalWithoutLuck = str + con + siz + dex + app + int + pow + edu
-  const totalWithLuck = totalWithoutLuck + luk
 
   return {
-    str,
-    con,
-    siz,
-    dex,
-    app,
-    int,
-    pow,
-    edu,
-    luk,
-    hp,
-    mp,
-    san,
-    db,
-    build,
-    mov,
+    str, con, siz, dex, app, int, pow, edu, luk,
+    hp: Math.floor((con + siz) / 10),
+    mp: Math.floor(pow / 5),
+    san: pow,
+    db, build,
+    mov: dex < siz && str < siz ? 7 : dex > siz && str > siz ? 9 : 8,
     totalWithoutLuck,
-    totalWithLuck,
+    totalWithLuck: totalWithoutLuck + luk,
   }
 }
 
@@ -586,22 +483,10 @@ export function formatCocInvestigator(c: CocInvestigator, idx?: number): string 
   )
 }
 
-export interface DndStatsSet {
-  stats: number[]
-  rolls: number[][]
-  total: number
-}
-
-export function generateDndStats(rng: RandomIntFn = cryptoRandomInt): DndStatsSet {
-  const stats: number[] = []
-  const rolls: number[][] = []
-  for (let i = 0; i < 6; i++) {
-    const four = [rng(1, 6), rng(1, 6), rng(1, 6), rng(1, 6)]
-    const sorted = [...four].sort((a, b) => b - a)
-    const sum = sorted[0]! + sorted[1]! + sorted[2]!
-    stats.push(sum)
-    rolls.push(four)
-  }
-  const total = stats.reduce((a, b) => a + b, 0)
-  return { stats, rolls, total }
+export function generateDndStats(rng: RandomIntFn = cryptoRandomInt): { stats: number[]; total: number } {
+  const stats = Array.from({ length: 6 }, () => {
+    const four = [rng(1, 6), rng(1, 6), rng(1, 6), rng(1, 6)].sort((a, b) => b - a)
+    return four[0]! + four[1]! + four[2]!
+  })
+  return { stats, total: stats.reduce((a, b) => a + b, 0) }
 }
