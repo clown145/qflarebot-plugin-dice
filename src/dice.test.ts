@@ -8,17 +8,25 @@ import {
   judgeCoc7,
   normalizeAttrName,
   parseCheckQuery,
+  parseSanCheckArgs,
   rollSummaryInsanity,
   rollTempInsanity,
 } from './coc.js'
 import {
+  cryptoRandomInt,
   DiceError,
   evaluateRollInput,
   rollBonusPenalty,
   type DiceLimits,
   type RandomIntFn,
 } from './dice.js'
-import { parseAndEvalStOperations } from './store.js'
+import {
+  MAX_INIT_ENTRIES,
+  parseAndEvalStOperations,
+  removeInitEntry,
+  sortAndUpsertInit,
+  emptyInitState,
+} from './store.js'
 
 const DEFAULT_LIMITS: DiceLimits = {
   defaultSides: 100,
@@ -75,7 +83,7 @@ describe('安全骰子表达式引擎', () => {
     expect(r7.reason).toBe('boss')
   })
 
-  it('支持四则运算、一元正负、括号优先级与整除截断', () => {
+  it('支持四则运算、一元正负、括号优先级、整除截断与 -0 归一化', () => {
     const r1 = evaluateRollInput('(2d6+4)*2 暴击', DEFAULT_LIMITS, seqRng([3, 5]))
     expect(r1.total).toBe(24)
     expect(r1.reason).toBe('暴击')
@@ -86,9 +94,15 @@ describe('安全骰子表达式引擎', () => {
     const r3 = evaluateRollInput('3d6+2 伤害', DEFAULT_LIMITS, seqRng([2, 4, 6]))
     expect(r3.total).toBe(14)
     expect(r3.reason).toBe('伤害')
+
+    // -0 归一化：-0、-1/2、0*-1、0/-2 均必须返回正 0
+    for (const expr of ['-0', '-1/2', '0*-1', '0/-2']) {
+      const res = evaluateRollInput(expr, DEFAULT_LIMITS)
+      expect(Object.is(res.total, 0)).toBe(true)
+    }
   })
 
-  it('支持 kh / k / kl / dh / dl 留弃骰修饰符', () => {
+  it('支持 kh / k / kl / dh / dl 留弃骰修饰符（含命运骰 4dFkh3 / dFkh1 / 4dFdl1）', () => {
     const kh = evaluateRollInput('4d6kh3', DEFAULT_LIMITS, seqRng([2, 6, 4, 5]))
     expect(kh.total).toBe(15)
     expect(kh.rounds[0]!.detail).toContain('舍:2')
@@ -104,32 +118,44 @@ describe('安全骰子表达式引擎', () => {
 
     const dl = evaluateRollInput('4d6dl1', DEFAULT_LIMITS, seqRng([2, 6, 3, 4]))
     expect(dl.total).toBe(13)
+
+    const fKh = evaluateRollInput('4dFkh3', DEFAULT_LIMITS, seqRng([-1, 1, 0, 1]))
+    expect(fKh.normalizedExpr).toBe('4dFkh3')
+    expect(fKh.total).toBe(2)
+
+    const fSingle = evaluateRollInput('dFkh1', DEFAULT_LIMITS, seqRng([1]))
+    expect(fSingle.normalizedExpr).toBe('1dFkh1')
+    expect(fSingle.total).toBe(1)
+
+    const fDl = evaluateRollInput('4dFdl1', DEFAULT_LIMITS, seqRng([-1, -1, 0, 1]))
+    expect(fDl.total).toBe(0)
+
+    // dfoo 不应被误判为命运骰表达式，而是纯原因
+    const dfoo = evaluateRollInput('dfoo', DEFAULT_LIMITS, seqRng([77]))
+    expect(dfoo.reason).toBe('dfoo')
+    expect(dfoo.total).toBe(77)
   })
 
   it('支持 COC7 奖励骰与惩罚骰，正确处理 00 = 100 边界', () => {
-    // 主十位 0 + 个位 0 => 100，奖励十位 3 => 30，取小为 30
     const b00 = rollBonusPenalty('b', 1, seqRng([0, 0, 3]))
     expect(b00.baseValue).toBe(100)
     expect(b00.candidates).toEqual([100, 30])
     expect(b00.result).toBe(30)
 
-    // 主十位 0 + 个位 0 => 100，惩罚十位 3 => 30，取大为 100
     const p00 = rollBonusPenalty('p', 1, seqRng([0, 0, 3]))
     expect(p00.candidates).toEqual([100, 30])
     expect(p00.result).toBe(100)
 
-    // 主十位 4 + 个位 0 => 40，惩罚十位 [0, 8] => [100, 80]，取大为 100
     const p2 = rollBonusPenalty('p', 2, seqRng([4, 0, 0, 8]))
     expect(p2.candidates).toEqual([40, 100, 80])
     expect(p2.result).toBe(100)
 
-    // 在表达式中直接调用 b2
     const exprRes = evaluateRollInput('b2 侦查', DEFAULT_LIMITS, seqRng([7, 5, 2, 0]))
     expect(exprRes.total).toBe(5)
     expect(exprRes.reason).toBe('侦查')
   })
 
-  it('支持多轮前缀 N# 与大骰池紧凑摘要', () => {
+  it('支持多轮前缀 N#、大骰池紧凑摘要，并强制跨多轮全局总骰数预算', () => {
     const multi = evaluateRollInput('3#1d100', DEFAULT_LIMITS, seqRng([12, 45, 99]))
     expect(multi.totals).toEqual([12, 45, 99])
     expect(multi.rounds).toHaveLength(3)
@@ -137,9 +163,21 @@ describe('安全骰子表达式引擎', () => {
     const bigPool = evaluateRollInput('25d6', DEFAULT_LIMITS, seqRng(Array(25).fill(3)))
     expect(bigPool.total).toBe(75)
     expect(bigPool.rounds[0]!.detail).toContain('共25枚')
+
+    // 跨多轮全局骰数超限在掷骰前直接拦截，不消耗任何一次 RNG
+    let rngCalled = 0
+    const countingRng: RandomIntFn = (min) => {
+      rngCalled += 1
+      return min
+    }
+    expect(() =>
+      evaluateRollInput('50#500d10000', { ...DEFAULT_LIMITS, maxDiceCount: 500, maxRounds: 50 }, countingRng),
+    ).toThrow(/多轮总骰子数量/)
+    expect(() => evaluateRollInput('20#10d6', DEFAULT_LIMITS, countingRng)).toThrow(/多轮总骰子数量/)
+    expect(rngCalled).toBe(0)
   })
 
-  it('严格拦截越界、语法错误、除零与深层嵌套炸弹', () => {
+  it('严格拦截越界、语法错误、除零、1d6dh1 提示、随机范围超限与深层嵌套炸弹', () => {
     expect(() => evaluateRollInput('101d6', DEFAULT_LIMITS)).toThrow(DiceError)
     expect(() => evaluateRollInput('60d6+50d6', DEFAULT_LIMITS)).toThrow(DiceError)
     expect(() => evaluateRollInput('1d10001', DEFAULT_LIMITS)).toThrow(DiceError)
@@ -149,9 +187,11 @@ describe('安全骰子表达式引擎', () => {
     expect(() => evaluateRollInput('1d0', DEFAULT_LIMITS)).toThrow(DiceError)
     expect(() => evaluateRollInput('b4', DEFAULT_LIMITS)).toThrow(DiceError)
     expect(() => evaluateRollInput('4d6dl4', DEFAULT_LIMITS)).toThrow(DiceError)
+    expect(() => evaluateRollInput('1d6dh1', DEFAULT_LIMITS)).toThrow(/舍弃数量必须小于骰子个数/)
     expect(() => evaluateRollInput('1d6 / 0', DEFAULT_LIMITS, seqRng([4]))).toThrow(/除数不能为 0/)
     expect(() => evaluateRollInput('(1d6+2', DEFAULT_LIMITS)).toThrow(/括号未闭合/)
     expect(() => evaluateRollInput('1d6+2)', DEFAULT_LIMITS)).toThrow(/多余的右括号/)
+    expect(() => cryptoRandomInt(0, 0x1_0000_0000)).toThrow(/32 位安全上限/)
 
     const deep = '('.repeat(20) + '1d6' + ')'.repeat(20)
     expect(() => evaluateRollInput(deep, DEFAULT_LIMITS)).toThrow(/嵌套深度/)
@@ -161,9 +201,8 @@ describe('安全骰子表达式引擎', () => {
   })
 })
 
-describe('COC7 规则、理智、成长与人物生成', () => {
+describe('COC7 规则、理智、成长、先攻与人物生成', () => {
   it('6 种 COC7 房规精确判定大成功、极难、困难、普通、失败、大失败', () => {
-    // 规则 0：目标 <50 时 96-100 大失败，>=50 时仅 100 大失败
     expect(judgeCoc7(1, 40, 0).level).toBe('大成功')
     expect(judgeCoc7(8, 40, 0).level).toBe('极难成功')
     expect(judgeCoc7(20, 40, 0).level).toBe('困难成功')
@@ -173,34 +212,55 @@ describe('COC7 规则、理智、成长与人物生成', () => {
     expect(judgeCoc7(96, 60, 0).level).toBe('失败')
     expect(judgeCoc7(100, 60, 0).level).toBe('大失败')
 
-    // 规则 1：1 大成功 / 96-100 大失败
     expect(judgeCoc7(2, 60, 1).level).toBe('极难成功')
     expect(judgeCoc7(96, 60, 1).level).toBe('大失败')
 
-    // 规则 2：1-5 且 <= 目标值大成功
     expect(judgeCoc7(5, 50, 2).level).toBe('大成功')
     expect(judgeCoc7(5, 3, 2).level).toBe('失败')
 
-    // 规则 3：1-5 直接大成功
     expect(judgeCoc7(5, 3, 3).level).toBe('大成功')
 
-    // 规则 4：1-5 且 <= 目标值/10 大成功
     expect(judgeCoc7(4, 40, 4).level).toBe('大成功')
     expect(judgeCoc7(5, 40, 4).level).toBe('极难成功')
 
-    // 规则 5：1-2 大成功
     expect(judgeCoc7(2, 50, 5).level).toBe('大成功')
     expect(judgeCoc7(3, 50, 5).level).toBe('极难成功')
   })
 
-  it('属性别名规范化与 .ra 查询解析正确', () => {
+  it('属性别名规范化与 .ra 查询解析正确（含 b60 / p50 / 技能 60+10 / spot hidden / 上限校验）', () => {
     expect(normalizeAttrName('STR')).toBe('力量')
     expect(normalizeAttrName('灵感')).toBe('智力')
     expect(normalizeAttrName('hp')).toBe('生命')
     expect(normalizeAttrName('SAN')).toBe('理智')
     expect(normalizeAttrName('信用评级')).toBe('信用')
     expect(normalizeAttrName('cm')).toBe('克苏鲁神话')
+    expect(normalizeAttrName('spot hidden')).toBe('侦查')
 
+    expect(parseCheckQuery('b60')).toEqual({
+      bonusPenalty: { mode: 'b', count: 1 },
+      modifier: 0,
+      explicitTarget: 60,
+    })
+    expect(parseCheckQuery('p50')).toEqual({
+      bonusPenalty: { mode: 'p', count: 1 },
+      modifier: 0,
+      explicitTarget: 50,
+    })
+    expect(parseCheckQuery('b2 60')).toEqual({
+      bonusPenalty: { mode: 'b', count: 2 },
+      modifier: 0,
+      explicitTarget: 60,
+    })
+    expect(parseCheckQuery('p3 侦查')).toEqual({
+      bonusPenalty: { mode: 'p', count: 3 },
+      skillName: '侦查',
+      modifier: 0,
+    })
+    expect(parseCheckQuery('b 侦查')).toEqual({
+      bonusPenalty: { mode: 'b', count: 1 },
+      skillName: '侦查',
+      modifier: 0,
+    })
     expect(parseCheckQuery('b2 侦查 60')).toEqual({
       bonusPenalty: { mode: 'b', count: 2 },
       skillName: '侦查',
@@ -210,6 +270,20 @@ describe('COC7 规则、理智、成长与人物生成', () => {
     expect(parseCheckQuery('力量+10')).toEqual({
       skillName: '力量',
       modifier: 10,
+    })
+    expect(parseCheckQuery('侦查 60+10')).toEqual({
+      skillName: '侦查',
+      modifier: 10,
+      explicitTarget: 60,
+    })
+    expect(parseCheckQuery('spot hidden 60+10')).toEqual({
+      skillName: 'spot hidden',
+      modifier: 10,
+      explicitTarget: 60,
+    })
+    expect(parseCheckQuery('spot hidden')).toEqual({
+      skillName: 'spot hidden',
+      modifier: 0,
     })
     expect(parseCheckQuery('p2 图书馆 50')).toEqual({
       bonusPenalty: { mode: 'p', count: 2 },
@@ -225,6 +299,8 @@ describe('COC7 规则、理智、成长与人物生成', () => {
       skillName: 'pow',
       modifier: 0,
     })
+    expect(() => parseCheckQuery('9999')).toThrow(/0~1000/)
+    expect(() => parseSanCheckArgs('1/1d6 9999')).toThrow(/0~1000/)
 
     const chk = executeCocCheck({
       skillLabel: '侦查',
@@ -238,7 +314,23 @@ describe('COC7 规则、理智、成长与人物生成', () => {
     expect(chk.judgment.level).toBe('极难成功')
   })
 
-  it('.sc 理智检定正确扣减、钳制并标记临时/不定性疯狂', () => {
+  it('.sc 预先校验双分支语法，正确扣减、钳制负 SAN 并标记疯狂', () => {
+    // 即使 1d100 将成功，失败分支非法也必须在掷骰前报错
+    let rngCalled = 0
+    expect(() =>
+      executeSanCheck({
+        currentSan: 80,
+        successExpr: '1',
+        failureExpr: 'invalid',
+        limits: DEFAULT_LIMITS,
+        rng: () => {
+          rngCalled += 1
+          return 10
+        },
+      }),
+    ).toThrow(DiceError)
+    expect(rngCalled).toBe(0)
+
     const tempMad = executeSanCheck({
       currentSan: 50,
       successExpr: '1',
@@ -261,6 +353,17 @@ describe('COC7 规则、理智、成长与人物生成', () => {
     })
     expect(zeroSan.newSan).toBe(0)
     expect(zeroSan.zeroSanMadness).toBe(true)
+
+    // 负数 currentSan 自动钳制到 0
+    const negSan = executeSanCheck({
+      currentSan: -5,
+      successExpr: '0',
+      failureExpr: '1',
+      limits: DEFAULT_LIMITS,
+      rng: seqRng([1]),
+    })
+    expect(negSan.initialSan).toBe(0)
+    expect(negSan.newSan).toBe(0)
   })
 
   it('.en 成长、.ti/.li 疯狂表与 .coc/.dnd 生成正确', () => {
@@ -286,7 +389,6 @@ describe('COC7 规则、理智、成长与人物生成', () => {
     expect(li.hours).toBe(5)
     expect(li.symptom).toContain('失忆')
 
-    // 固定每个 d6 掷 4：3d6*5=60, (2d6+6)*5=70
     const inv = generateCocInvestigator(() => 4)
     expect(inv.str).toBe(60)
     expect(inv.siz).toBe(70)
@@ -311,7 +413,7 @@ describe('COC7 规则、理智、成长与人物生成', () => {
     expect(dnd.total).toBe(77)
   })
 
-  it('.st 属性解析支持紧贴中文、冒号/等号、增减与骰子表达式', () => {
+  it('.st 属性解析支持复合负号表达式、紧贴中文、冒号/等号与跨属性全局骰子预算', () => {
     const ops1 = parseAndEvalStOperations('力量60敏捷50体质55', DEFAULT_LIMITS)
     expect(ops1).toEqual([
       { kind: 'set', rawName: '力量', key: '力量', value: 60 },
@@ -319,10 +421,41 @@ describe('COC7 规则、理智、成长与人物生成', () => {
       { kind: 'set', rawName: '体质', key: '体质', value: 55 },
     ])
 
-    const ops2 = parseAndEvalStOperations('STR:60 san=65 hp-3 理智+1d3', DEFAULT_LIMITS, seqRng([2]))
-    expect(ops2[0]).toMatchObject({ kind: 'set', key: '力量', value: 60 })
-    expect(ops2[1]).toMatchObject({ kind: 'set', key: '理智', value: 65 })
-    expect(ops2[2]).toMatchObject({ kind: 'delta', key: '生命', delta: -3 })
-    expect(ops2[3]).toMatchObject({ kind: 'delta', key: '理智', delta: 2 })
+    // 复合有符号表达式：-2-3=-5, -1d4-2 (1d4=1) => -3, -3+1=-2, +1-5=-4
+    const opsCompound = parseAndEvalStOperations(
+      'hp-2-3 san-1d4-2 mp-3+1 幸运+1-5',
+      DEFAULT_LIMITS,
+      seqRng([1]),
+    )
+    expect(opsCompound[0]).toMatchObject({ kind: 'delta', key: '生命', delta: -5 })
+    expect(opsCompound[1]).toMatchObject({ kind: 'delta', key: '理智', delta: -3 })
+    expect(opsCompound[2]).toMatchObject({ kind: 'delta', key: '魔法', delta: -2 })
+    expect(opsCompound[3]).toMatchObject({ kind: 'delta', key: '幸运', delta: -4 })
+
+    // 跨多属性共享全局骰数预算
+    expect(() => parseAndEvalStOperations('a+60d6 b+50d6', DEFAULT_LIMITS, () => 1)).toThrow(/总骰子数量/)
+  })
+
+  it('先攻移除当前最后一位时自动进入下一轮，并限制最多 50 个单位', () => {
+    const state = {
+      round: 1,
+      turnIndex: 2,
+      entries: [
+        { name: '勇者', value: 18 },
+        { name: '守卫', value: 15 },
+        { name: '哥布林', value: 12 },
+      ],
+    }
+    const { state: next, removed } = removeInitEntry(state, '哥布林')
+    expect(removed).toBe(true)
+    expect(next.round).toBe(2)
+    expect(next.turnIndex).toBe(0)
+    expect(next.entries.map((e) => e.name)).toEqual(['勇者', '守卫'])
+
+    let full = emptyInitState()
+    for (let i = 0; i < MAX_INIT_ENTRIES; i++) {
+      full = sortAndUpsertInit(full, { name: `单位${i}`, value: i })
+    }
+    expect(() => sortAndUpsertInit(full, { name: '超限单位', value: 99 })).toThrow(/最多容纳 50/)
   })
 })

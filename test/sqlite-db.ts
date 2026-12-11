@@ -43,7 +43,7 @@ export function createSqliteDB(): { db: ScopedDB; raw: DatabaseSync } {
           const stmt = sqlite.prepare(item.sql)
           const params = bind(item.params ?? [])
           const trimmed = item.sql.trim().toUpperCase()
-          if (trimmed.startsWith('SELECT') || trimmed.startsWith('WITH')) {
+          if (trimmed.startsWith('SELECT') || trimmed.startsWith('WITH') || /\bRETURNING\b/.test(trimmed)) {
             const rows = stmt.all(...params) as T[]
             results.push({ changes: 0, results: rows })
           } else {

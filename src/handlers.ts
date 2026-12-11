@@ -10,6 +10,7 @@ import {
   generateCocInvestigator,
   generateDndStats,
   lookupSheetAttr,
+  MAX_EXPLICIT_TARGET,
   normalizeAttrName,
   parseCheckQuery,
   parseSanCheckArgs,
@@ -41,6 +42,7 @@ import {
   getProfile,
   getSheet,
   listSheetCards,
+  MAX_ATTRS_PER_CARD,
   parseAndEvalStOperations,
   removeInitEntry,
   sortAndUpsertInit,
@@ -54,6 +56,8 @@ import {
   fallbackDisplayName,
   getScopeId,
   normalizeCocRule,
+  validateCardName,
+  validateDisplayLabel,
   type CocHouseRule,
   type Config,
 } from './types.js'
@@ -94,23 +98,47 @@ async function resolveActorContext(env: HandlerEnv): Promise<{
   }
 }
 
-function formatError(err: unknown): string {
+/** 仅向用户返回明确的 DiceError 业务错误；非预期存储/运行时异常记录日志后上抛，避免泄露底层错误细节 */
+function handleKnownError(env: HandlerEnv, err: unknown, action: string): string {
   if (err instanceof DiceError) return `❌ ${err.message}`
-  return `❌ 执行失败：${err instanceof Error ? err.message : String(err)}`
+  env.ctx.logger.error(`${action}执行异常`, {
+    error: err instanceof Error ? err.message : String(err),
+  })
+  throw err
 }
 
-export async function handleRoll(env: HandlerEnv, argText: string): Promise<string> {
+function normalizeRdArgText(argText: string, command: string): string {
+  const trimmed = argText.trim()
+  if (command.toLowerCase() === 'rd' && /^(\d+)(?=\s|$|[\u4e00-\u9fa5])/.test(trimmed)) {
+    return `1d${trimmed}`
+  }
+  return trimmed
+}
+
+function formatSignedDelta(expr: string, detail: string, delta: number): string {
+  const signed = delta >= 0 ? `+${delta}` : String(delta)
+  const normExpr = expr.replace(/^＋/, '+').replace(/^－/, '-').replace(/\s+/g, '')
+  if (normExpr === signed || normExpr === String(delta)) {
+    return signed
+  }
+  if (detail === signed || detail === String(delta) || detail === normExpr) {
+    return `${normExpr}(=${signed})`
+  }
+  return `${normExpr}(${detail}=${signed})`
+}
+
+export async function handleRoll(env: HandlerEnv, argText: string, command = 'r'): Promise<string> {
   try {
-    const [{ scopeId, displayName }, group] = await Promise.all([
+    const normalizedInput = normalizeRdArgText(argText, command)
+    const [{ displayName }, group] = await Promise.all([
       resolveActorContext(env),
       getGroupSettings(env.ctx.db, getScopeId(env.session)),
     ])
-    void scopeId
     const limits = buildDiceLimits(env.ctx.config, group.defaultDice)
-    const evalResult = evaluateRollInput(argText, limits, env.rng ?? cryptoRandomInt)
+    const evalResult = evaluateRollInput(normalizedInput, limits, env.rng ?? cryptoRandomInt)
     return formatRollReply(displayName, evalResult)
   } catch (err) {
-    return formatError(err)
+    return handleKnownError(env, err, '掷骰')
   }
 }
 
@@ -132,7 +160,7 @@ export async function handleHiddenRoll(env: HandlerEnv, argText: string): Promis
     if (!c2cUserId) {
       return [
         '🔒 你尚未绑定私聊暗骰接收通道，为避免泄露本次暗骰已取消。',
-        '绑定步骤：先在群内发送 /dice bind 获取 6 位绑定码，再私聊机器人发送 /dice bind <绑定码>，绑定后即可用 .rh 接收暗骰结果。',
+        '绑定步骤：先私聊机器人发送 /dice bind 获取 6 位绑定码，再回到群内发送 /dice bind <绑定码>，绑定后即可用 .rh 接收暗骰结果。',
       ].join('\n')
     }
 
@@ -147,14 +175,14 @@ export async function handleHiddenRoll(env: HandlerEnv, argText: string): Promis
       })
       return [
         '⚠️ 暗骰结果私聊发送失败（可能未开启私聊互动或主动消息额度受限）。',
-        '请尝试先私聊机器人发送任意消息，或重新执行 /dice bind 绑定通道。',
+        '请先私聊机器人发送任意消息，或私聊重新发送 /dice bind 并在群内绑定。',
       ].join('\n')
     }
 
     const reasonText = evalResult.reason ? `（${evalResult.reason}）` : ''
     return `🎲 ${displayName} 进行了一次暗骰${reasonText}，结果已私聊发送。`
   } catch (err) {
-    return formatError(err)
+    return handleKnownError(env, err, '暗骰')
   }
 }
 
@@ -199,7 +227,7 @@ export async function handleCocCheck(env: HandlerEnv, argText: string): Promise<
     })
     return formatCocCheckReply(displayName, res)
   } catch (err) {
-    return formatError(err)
+    return handleKnownError(env, err, 'COC7检定')
   }
 }
 
@@ -214,16 +242,17 @@ export async function handleSanCheck(env: HandlerEnv, argText: string): Promise<
 
     let currentSan: number
     let fromCard = false
-    let sheet = await getSheet(env.ctx.db, scopeId, env.session.userId, activeCard)
+    let sheet: Record<string, number> | null = null
 
     if (parsed.explicitSan !== undefined) {
       currentSan = parsed.explicitSan
     } else {
+      sheet = await getSheet(env.ctx.db, scopeId, env.session.userId, activeCard)
       const hit = sheet ? lookupSheetAttr(sheet, '理智') : null
       if (!hit) {
         return `❌ 角色卡「${activeCard}」中未设置理智(SAN)，请先用 .st san65 录入，或使用 .sc ${parsed.successExpr}/${parsed.failureExpr} <当前SAN>。`
       }
-      currentSan = hit.value
+      currentSan = Math.max(0, hit.value)
       fromCard = true
     }
 
@@ -236,13 +265,13 @@ export async function handleSanCheck(env: HandlerEnv, argText: string): Promise<
     })
 
     if (fromCard) {
-      sheet = { ...(sheet ?? {}), 理智: res.newSan }
-      await upsertSheet(env.ctx.db, scopeId, env.session.userId, activeCard, sheet)
+      const updatedSheet = { ...(sheet ?? {}), 理智: res.newSan }
+      await upsertSheet(env.ctx.db, scopeId, env.session.userId, activeCard, updatedSheet)
     }
 
     return formatSanCheckReply(displayName, res, fromCard)
   } catch (err) {
-    return formatError(err)
+    return handleKnownError(env, err, '理智检定')
   }
 }
 
@@ -252,16 +281,23 @@ export async function handleSkillGrowth(env: HandlerEnv, argText: string): Promi
     if (!trimmed) {
       return '❌ 请指定要成长的技能，例如：.en 侦查 或 .en 侦查 60'
     }
-    const match = /^([\u4e00-\u9fa5a-zA-Z_]+)(?:\s+(\d+)|(\d+))?$/.exec(trimmed)
+    const match = /^([\u4e00-\u9fa5a-zA-Z_][\u4e00-\u9fa5a-zA-Z_\s]*?)(?:\s+(\d+)|(\d+))?$/.exec(trimmed)
     if (!match) {
       return '❌ 技能成长格式：.en <技能名> [当前值]，例如：.en 侦查 或 .en 侦查 60'
     }
-    const skillName = match[1]!
+    const skillName = match[1]!.trim()
     const explicitStr = match[2] ?? match[3]
-    const explicitVal = explicitStr !== undefined ? Number(explicitStr) : undefined
+    let explicitVal: number | undefined
+    if (explicitStr !== undefined) {
+      const parsedVal = Number(explicitStr)
+      if (!Number.isSafeInteger(parsedVal) || parsedVal < 0 || parsedVal > MAX_EXPLICIT_TARGET) {
+        throw new DiceError('LIMIT', `技能当前值必须是 0~${MAX_EXPLICIT_TARGET} 之间的整数`)
+      }
+      explicitVal = parsedVal
+    }
 
     const { scopeId, displayName, activeCard } = await resolveActorContext(env)
-    let sheet = await getSheet(env.ctx.db, scopeId, env.session.userId, activeCard)
+    let sheet: Record<string, number> | null = null
     let currentVal: number
     let fromCard = false
     let canonicalKey = normalizeAttrName(skillName)
@@ -269,6 +305,7 @@ export async function handleSkillGrowth(env: HandlerEnv, argText: string): Promi
     if (explicitVal !== undefined) {
       currentVal = explicitVal
     } else {
+      sheet = await getSheet(env.ctx.db, scopeId, env.session.userId, activeCard)
       const hit = sheet ? lookupSheetAttr(sheet, skillName) : null
       if (!hit) {
         return `❌ 角色卡「${activeCard}」中未找到属性「${skillName}」，请先用 .st ${skillName}50 录入，或使用 .en ${skillName} <当前值>。`
@@ -285,8 +322,8 @@ export async function handleSkillGrowth(env: HandlerEnv, argText: string): Promi
     })
 
     if (res.succeeded && fromCard) {
-      sheet = { ...(sheet ?? {}), [canonicalKey]: res.newVal }
-      await upsertSheet(env.ctx.db, scopeId, env.session.userId, activeCard, sheet)
+      const updatedSheet = { ...(sheet ?? {}), [canonicalKey]: res.newVal }
+      await upsertSheet(env.ctx.db, scopeId, env.session.userId, activeCard, updatedSheet)
     }
 
     if (res.succeeded) {
@@ -297,7 +334,7 @@ export async function handleSkillGrowth(env: HandlerEnv, argText: string): Promi
     }
     return `📈 ${displayName} 进行「${res.skillLabel}」成长检定：1d100=${res.roll} / ${res.currentVal} → 【未成长】（${res.skillLabel} 维持 ${res.currentVal}）`
   } catch (err) {
-    return formatError(err)
+    return handleKnownError(env, err, '技能成长')
   }
 }
 
@@ -413,22 +450,23 @@ export async function handleSheet(env: HandlerEnv, argText: string): Promise<str
       } else {
         const prev = next[op.key] ?? 0
         const updated = prev + op.delta
+        if (!Number.isSafeInteger(updated)) {
+          throw new DiceError('LIMIT', `属性「${op.key}」调整后的数值超出安全整数范围`)
+        }
         next[op.key] = updated
-        const absDelta = Math.abs(op.delta)
-        const deltaStr =
-          op.expr === String(absDelta)
-            ? `${op.sign}${absDelta}`
-            : op.detail === String(absDelta)
-              ? `${op.sign}${op.expr}(=${absDelta})`
-              : `${op.sign}${op.expr}(${op.detail}=${absDelta})`
+        const deltaStr = formatSignedDelta(op.expr, op.detail, op.delta)
         changes.push(`${op.key}：${prev}${deltaStr}→${updated}`)
       }
+    }
+
+    if (Object.keys(next).length > MAX_ATTRS_PER_CARD) {
+      throw new DiceError('LIMIT', `单张角色卡最多保存 ${MAX_ATTRS_PER_CARD} 项属性`)
     }
 
     await upsertSheet(env.ctx.db, scopeId, env.session.userId, activeCard, next)
     return `✅ ${displayName} 已更新角色卡「${activeCard}」：${changes.join('，')}`
   } catch (err) {
-    return formatError(err)
+    return handleKnownError(env, err, '角色卡更新')
   }
 }
 
@@ -458,16 +496,9 @@ export async function handlePc(env: HandlerEnv, argText: string): Promise<string
     const action = subMatch[1]!.toLowerCase()
     const cardName = subMatch[2]?.trim() ?? ''
 
-    const validateCardName = (name: string): string | null => {
-      if (!name) return '❌ 请提供角色卡名称。'
-      if ([...name].length > 24) return '❌ 角色卡名称不能超过 24 个字符。'
-      if (/[\r\n]/.test(name)) return '❌ 角色卡名称不能包含换行符。'
-      return null
-    }
-
     if (action === 'new') {
       const err = validateCardName(cardName)
-      if (err) return err
+      if (err) return `❌ ${err}`
       const res = await createCharacterCard(env.ctx.db, scopeId, env.session.userId, cardName)
       if (!res.created) return `❌ ${res.reason}`
       return `✅ 已创建并切换到角色卡「${cardName}」。`
@@ -475,7 +506,7 @@ export async function handlePc(env: HandlerEnv, argText: string): Promise<string
 
     if (action === 'tag' || action === 'use' || action === 'switch') {
       const err = validateCardName(cardName)
-      if (err) return err
+      if (err) return `❌ ${err}`
       const existing = await getSheet(env.ctx.db, scopeId, env.session.userId, cardName)
       if (!existing && cardName !== DEFAULT_CARD_NAME) {
         return `❌ 未找到角色卡「${cardName}」，请先使用 .pc new ${cardName} 创建。`
@@ -486,7 +517,7 @@ export async function handlePc(env: HandlerEnv, argText: string): Promise<string
 
     if (action === 'del' || action === 'rm') {
       const err = validateCardName(cardName)
-      if (err) return err
+      if (err) return `❌ ${err}`
       const removed = await deleteSheet(env.ctx.db, scopeId, env.session.userId, cardName)
       if (!removed) {
         return `❌ 未找到角色卡「${cardName}」。`
@@ -502,7 +533,7 @@ export async function handlePc(env: HandlerEnv, argText: string): Promise<string
 
     return '❌ 未知子命令，用法：.pc new <卡名> | .pc tag <卡名> | .pc list | .pc del <卡名>'
   } catch (err) {
-    return formatError(err)
+    return handleKnownError(env, err, '角色卡管理')
   }
 }
 
@@ -518,8 +549,9 @@ export async function handleNickname(env: HandlerEnv, argText: string): Promise<
     const fallback = fallbackDisplayName(env.session)
     return `🏷️ 已清除自定义昵称，恢复默认名称：${fallback}`
   }
-  if ([...trimmed].length > 32 || /[\r\n]/.test(trimmed)) {
-    return '❌ 昵称长度不能超过 32 个字符且不能包含换行符。'
+  const labelErr = validateDisplayLabel(trimmed, '昵称', 32)
+  if (labelErr) {
+    return `❌ ${labelErr}`
   }
   await upsertProfile(env.ctx.db, scopeId, env.session.userId, trimmed, activeCard)
   return `🏷️ 已将当前会话骰娘昵称设置为：${trimmed}`
@@ -553,12 +585,19 @@ export async function handleRollInit(env: HandlerEnv, argText: string): Promise<
 
     const evalResult = evaluateRollInput(exprInput, { ...limits, maxRounds: 1 }, env.rng ?? cryptoRandomInt)
     const round = evalResult.rounds[0]!
-    const entryName = nameOverride || evalResult.reason || displayName
+    const entryName = (nameOverride || evalResult.reason || displayName).trim()
+    const nameErr = validateDisplayLabel(entryName, '先攻单位名称', 32)
+    if (nameErr) {
+      return `❌ ${nameErr}`
+    }
+
+    const isPlainConst = round.normalizedExpr === String(round.total) && round.detail === String(round.total)
+    const rollDisplay = isPlainConst ? String(round.total) : formatSingleRollLine(round)
 
     const nextInit = sortAndUpsertInit(group.init, {
       name: entryName,
       value: round.total,
-      detail: formatSingleRollLine(round),
+      ...(isPlainConst ? {} : { detail: rollDisplay }),
       userId: env.session.userId,
     })
 
@@ -569,9 +608,9 @@ export async function handleRollInit(env: HandlerEnv, argText: string): Promise<
       init: nextInit,
     })
 
-    return `⚔️ ${entryName} 投掷先攻：${formatSingleRollLine(round)}（已加入先攻列表）`
+    return `⚔️ ${entryName} 投掷先攻：${rollDisplay}（已加入先攻列表）`
   } catch (err) {
-    return formatError(err)
+    return handleKnownError(env, err, '先攻投掷')
   }
 }
 
@@ -660,32 +699,45 @@ export async function handleSetCoc(env: HandlerEnv, argText: string): Promise<st
 }
 
 export async function handleDiceBind(env: HandlerEnv, argText: string): Promise<string> {
-  const codeArg = argText.trim()
-  if (env.session.scene === 'c2c') {
-    if (!codeArg) {
-      return '🔗 请先在群聊发送 /dice bind 获取 6 位绑定码，然后回到私聊发送 /dice bind <绑定码> 完成绑定。'
+  try {
+    const codeArg = argText.trim()
+
+    if (env.session.scene === 'guild_dm') {
+      return 'ℹ️ 频道私信本身已经是私密会话，无需绑定，直接使用 .rh 即可。'
     }
-    const groupUserId = await consumeBindCode(env.ctx.db, codeArg, env.session.userId)
-    if (!groupUserId) {
-      return '❌ 绑定码无效或已过期，请在群聊重新发送 /dice bind 获取新的绑定码。'
+
+    if (env.session.scene === 'c2c') {
+      if (codeArg) {
+        return '🔗 请在私聊直接发送 /dice bind（不带参数）获取 6 位绑定码，然后到目标群聊中发送 /dice bind <绑定码> 完成绑定。'
+      }
+      const { code } = await createBindCode(env.ctx.db, env.session.userId, Date.now(), env.rng ?? cryptoRandomInt)
+      return [
+        `🔗 已生成暗骰私聊绑定码：${code}（5 分钟内有效）`,
+        `请在目标群聊中发送：/dice bind ${code}`,
+        '请勿将绑定码转发给他人；核销后立即失效。',
+      ].join('\n')
+    }
+
+    // 群聊 / 频道中仅允许核销私聊签发的绑定码，绝不在公开群内广播新绑定码
+    if (!codeArg) {
+      return '🔒 为防止绑定码在群内泄露，请先私聊机器人发送 /dice bind 获取 6 位绑定码，再回到本群发送 /dice bind <绑定码> 完成绑定。'
+    }
+    const c2cUserId = await consumeBindCode(env.ctx.db, codeArg, env.session.userId)
+    if (!c2cUserId) {
+      return '❌ 绑定码无效或已过期，请私聊机器人重新发送 /dice bind 获取新的绑定码。'
     }
     return '✅ 暗骰私聊通道绑定成功！现在可以在群聊中使用 .rh 进行暗骰，结果将通过私聊发送给你。'
+  } catch (err) {
+    return handleKnownError(env, err, '暗骰绑定')
   }
-
-  // 群聊/频道中生成 6 位绑定码
-  const { code } = await createBindCode(env.ctx.db, env.session.userId, Date.now(), env.rng ?? cryptoRandomInt)
-  return [
-    `🔗 已生成暗骰私聊绑定码：${code}（10 分钟内有效）`,
-    `请私聊机器人发送：/dice bind ${code}`,
-  ].join('\n')
 }
 
 export async function handleDiceUnbind(env: HandlerEnv): Promise<string> {
-  const changes = await deleteDmLinks(env.ctx.db, env.session.userId)
-  if (changes === 0) {
-    return 'ℹ️ 当前没有已绑定的暗骰私聊通道。'
+  const { linksRemoved, codesRemoved } = await deleteDmLinks(env.ctx.db, env.session.userId)
+  if (linksRemoved === 0 && codesRemoved === 0) {
+    return 'ℹ️ 当前没有已绑定的暗骰私聊通道或未核销的绑定码。'
   }
-  return '✅ 已解除暗骰私聊绑定。'
+  return '✅ 已解除暗骰私聊绑定并清理未使用的绑定码。'
 }
 
 export async function handleDiceDefaultSides(env: HandlerEnv, argText: string): Promise<string> {
@@ -723,14 +775,13 @@ export async function handleDiceDefaultSides(env: HandlerEnv, argText: string): 
   return `✅ 已将当前会话默认骰面设置为：d${sides}`
 }
 
-export function buildHelpText(config: Config): string {
-  const dotHint = config.enable_dot_prefix ? '支持 / 与 . / 。 前缀（如 .r1d100、.ra侦查）' : '当前仅启用 / 命令前缀'
+export function buildHelpText(): string {
   return [
     '🎲 TRPG 跑团骰娘 指令速查',
-    dotHint,
+    '支持 / 与 . / 。 前缀（如 .r1d100、.ra侦查、.st力量60）',
     '• 掷骰：.r [表达式] [原因]（支持 kh/kl/dh/dl、b/p、dF、N# 多轮）',
-    '• 暗骰：.rh [表达式] [原因]（群内需先 /dice bind 绑定私聊）',
-    '• COC7 检定：.ra [b|p] <技能|数值> [目标值] / .ra 力量+10',
+    '• 暗骰：.rh [表达式] [原因]（先私聊 /dice bind 获取绑定码，再到群内 /dice bind <码>）',
+    '• COC7 检定：.ra [b|p] <技能|数值> [目标值] / .ra 力量+10 / .ra b60',
     '• 理智/成长/疯狂：.sc <成功>/<失败> [SAN] | .en <技能> | .ti | .li',
     '• 人物生成：.coc [1-5] | .dnd [1-5]',
     '• 角色卡与昵称：.st 力量60 侦查70 / .st hp-3 / .st show | .pc new/tag/list/del | .nn <昵称>',
@@ -742,7 +793,7 @@ export function buildHelpText(config: Config): string {
 export async function handleDiceRoot(env: HandlerEnv, argText: string): Promise<string> {
   const trimmed = argText.trim()
   if (!trimmed || /^help$/i.test(trimmed)) {
-    return buildHelpText(env.ctx.config)
+    return buildHelpText()
   }
   const [sub = '', ...rest] = trimmed.split(/\s+/)
   const restText = rest.join(' ')
@@ -755,7 +806,7 @@ export async function handleDiceRoot(env: HandlerEnv, argText: string): Promise<
     case 'set':
       return handleDiceDefaultSides(env, restText)
     default:
-      return buildHelpText(env.ctx.config)
+      return buildHelpText()
   }
 }
 
@@ -770,13 +821,13 @@ export async function dispatchDotCommand(
 
   switch (cmd) {
     case 'r':
-      return handleRoll(env, argText)
+      return handleRoll(env, argText, 'r')
     case 'rd': {
-      // 兼容 .rd100 / .rd20+3 / .rd% 等紧凑写法：若紧跟数字或 % 且无空格，按 d<剩余> 解析
-      if (rawAfterCmd.length > 0 && /^[\d%％]/.test(rawAfterCmd)) {
-        return handleRoll(env, `d${rawAfterCmd.trim()}`)
+      // 兼容 .rd100 / .rd% / .rd％ / .rdF / .rdFkh1 等紧凑写法，以及 .rd 100
+      if (rawAfterCmd.length > 0 && /^[\d%％fF]/.test(rawAfterCmd)) {
+        return handleRoll(env, `d${rawAfterCmd.trim()}`, 'r')
       }
-      return handleRoll(env, argText)
+      return handleRoll(env, argText, 'rd')
     }
     case 'rh':
       return handleHiddenRoll(env, argText)

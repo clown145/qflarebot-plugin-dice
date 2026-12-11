@@ -10,7 +10,6 @@ import {
 import {
   DEFAULT_CARD_NAME,
   normalizeCocRule,
-  type CocHouseRule,
   type GroupSettings,
   type InitEntry,
   type InitState,
@@ -20,9 +19,11 @@ import {
 
 const BIND_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const BIND_CODE_LENGTH = 6
-export const BIND_CODE_TTL_MS = 10 * 60_000
-const MAX_ATTRS_PER_CARD = 200
-const MAX_CARDS_PER_USER = 20
+export const BIND_CODE_TTL_MS = 5 * 60_000
+export const MAX_ATTRS_PER_CARD = 200
+export const MAX_CARDS_PER_USER = 20
+export const MAX_INIT_ENTRIES = 50
+export const MAX_ATTR_NAME_LENGTH = 40
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS {sheets} (
@@ -55,7 +56,7 @@ CREATE TABLE IF NOT EXISTS {dm_links} (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS {bind_codes} (
   code TEXT NOT NULL PRIMARY KEY,
-  group_user_id TEXT NOT NULL,
+  c2c_user_id TEXT NOT NULL,
   expires_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 `
@@ -322,66 +323,87 @@ export function generateBindCode(rng: RandomIntFn = cryptoRandomInt): string {
   return code
 }
 
+/**
+ * 在私聊（C2C）生成一次性绑定码：
+ * 1. 先清理已过期记录及该私聊用户此前未核销的旧绑定码；
+ * 2. 使用 INSERT OR IGNORE + 碰撞重试，绝不覆盖他人的有效绑定码。
+ */
 export async function createBindCode(
   db: PluginDB,
-  groupUserId: string,
+  c2cUserId: string,
   now = Date.now(),
   rng: RandomIntFn = cryptoRandomInt,
 ): Promise<{ code: string; expiresAt: number }> {
-  const code = generateBindCode(rng)
   const expiresAt = now + BIND_CODE_TTL_MS
-  await db.batch([
-    { sql: 'DELETE FROM {bind_codes} WHERE expires_at <= ?', params: [now] },
-    {
-      sql: 'INSERT INTO {bind_codes} (code, group_user_id, expires_at) VALUES (?, ?, ?) ON CONFLICT(code) DO UPDATE SET group_user_id = excluded.group_user_id, expires_at = excluded.expires_at',
-      params: [code, groupUserId, expiresAt],
-    },
-  ])
-  return { code, expiresAt }
+  await db.run('DELETE FROM {bind_codes} WHERE expires_at <= ? OR c2c_user_id = ?', now, c2cUserId)
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = generateBindCode(rng)
+    const res = await db.run(
+      'INSERT OR IGNORE INTO {bind_codes} (code, c2c_user_id, expires_at) VALUES (?, ?, ?)',
+      code,
+      c2cUserId,
+      expiresAt,
+    )
+    if (res.changes === 1) {
+      return { code, expiresAt }
+    }
+  }
+  throw new DiceError('LIMIT', '生成绑定码冲突次数过多，请稍后重试')
 }
 
+/**
+ * 在群聊/频道原子核销绑定码（单条 DELETE ... RETURNING 消除 TOCTOU 并发竞态），
+ * 随后写入 group_user_id -> c2c_user_id 映射并清理该私聊用户其他过期绑定码。
+ */
 export async function consumeBindCode(
   db: PluginDB,
   rawCode: string,
-  c2cUserId: string,
+  groupUserId: string,
   now = Date.now(),
 ): Promise<string | null> {
   const code = rawCode.trim().toUpperCase()
   if (!/^[A-Z0-9]{4,12}$/.test(code)) return null
 
-  const row = await db.first<{ group_user_id: string; expires_at: number }>(
-    'SELECT group_user_id, expires_at FROM {bind_codes} WHERE code = ?',
+  const row = await db.first<{ c2c_user_id: string }>(
+    'DELETE FROM {bind_codes} WHERE code = ? AND expires_at > ? RETURNING c2c_user_id',
     code,
+    now,
   )
-  if (!row || row.expires_at <= now) {
-    if (row) {
-      await db.run('DELETE FROM {bind_codes} WHERE code = ?', code)
-    }
+  if (!row) {
+    // 顺手清理可能已过期的同码记录
+    await db.run('DELETE FROM {bind_codes} WHERE code = ? AND expires_at <= ?', code, now)
     return null
   }
 
+  const c2cUserId = row.c2c_user_id
   await db.batch([
     {
       sql: 'INSERT INTO {dm_links} (group_user_id, c2c_user_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(group_user_id) DO UPDATE SET c2c_user_id = excluded.c2c_user_id, updated_at = excluded.updated_at',
-      params: [row.group_user_id, c2cUserId, now],
+      params: [groupUserId, c2cUserId, now],
     },
-    { sql: 'DELETE FROM {bind_codes} WHERE code = ?', params: [code] },
+    { sql: 'DELETE FROM {bind_codes} WHERE c2c_user_id = ?', params: [c2cUserId] },
   ])
-  return row.group_user_id
+  return c2cUserId
 }
 
-export async function deleteDmLinks(db: PluginDB, userId: string): Promise<number> {
-  const res = await db.run(
-    'DELETE FROM {dm_links} WHERE group_user_id = ? OR c2c_user_id = ?',
-    userId,
-    userId,
-  )
-  return res.changes
+export async function deleteDmLinks(
+  db: PluginDB,
+  userId: string,
+): Promise<{ linksRemoved: number; codesRemoved: number }> {
+  const [linksRes, codesRes] = await db.batch([
+    { sql: 'DELETE FROM {dm_links} WHERE group_user_id = ? OR c2c_user_id = ?', params: [userId, userId] },
+    { sql: 'DELETE FROM {bind_codes} WHERE c2c_user_id = ?', params: [userId] },
+  ])
+  return {
+    linksRemoved: linksRes?.changes ?? 0,
+    codesRemoved: codesRes?.changes ?? 0,
+  }
 }
 
 export type StOperation =
   | { kind: 'set'; rawName: string; key: string; value: number }
-  | { kind: 'delta'; rawName: string; key: string; sign: '+' | '-'; expr: string; delta: number; detail: string }
+  | { kind: 'delta'; rawName: string; key: string; expr: string; delta: number; detail: string }
 
 function isNameChar(ch: string | undefined): boolean {
   if (!ch) return false
@@ -390,7 +412,8 @@ function isNameChar(ch: string | undefined): boolean {
 
 /**
  * 解析 .st 属性录入与增减语句：
- * 支持 `力量60敏捷50体质55`、`力量60 侦查70 hp12 san65`、`STR:60 san=65`、`hp-3`、`san+1d3`、`生命-1d4+1`
+ * 支持 `力量60敏捷50体质55`、`力量60 侦查70 hp12 san65`、`STR:60 san=65`、`hp-3`、`hp-2-3`、`san+1d3`、`生命-1d4-2`
+ * 直接按有符号算术表达式求值，避免错误吞掉复合负号表达式；并在全语句内共享单次总骰子预算。
  */
 export function parseAndEvalStOperations(
   rawText: string,
@@ -400,6 +423,7 @@ export function parseAndEvalStOperations(
   const text = rawText.trim()
   const ops: StOperation[] = []
   let pos = 0
+  let remainingDiceBudget = limits.maxDiceCount
 
   const skipSep = () => {
     while (pos < text.length && /[\s,，;；]/.test(text[pos]!)) pos += 1
@@ -409,11 +433,18 @@ export function parseAndEvalStOperations(
     skipSep()
     if (pos >= text.length) break
 
+    if (ops.length >= MAX_ATTRS_PER_CARD) {
+      throw new DiceError('LIMIT', `单次最多操作 ${MAX_ATTRS_PER_CARD} 项属性`)
+    }
+
     const nameStart = pos
     while (pos < text.length && isNameChar(text[pos])) pos += 1
     const rawName = text.slice(nameStart, pos)
     if (!rawName) {
       throw new DiceError('SYNTAX', `无法解析属性片段：「${text.slice(pos, pos + 16)}」`)
+    }
+    if ([...rawName].length > MAX_ATTR_NAME_LENGTH) {
+      throw new DiceError('LIMIT', `属性名「${rawName.slice(0, 12)}…」长度不能超过 ${MAX_ATTR_NAME_LENGTH} 字符`)
     }
     const key = normalizeAttrName(rawName)
     if (!key) {
@@ -445,25 +476,32 @@ export function parseAndEvalStOperations(
       continue
     }
 
-    // 情况 2：+/- 增减（支持整数与骰子表达式，如 hp-3、san+1d3、生命-1d4+1）
+    // 情况 2：+/- 增减（支持复合有符号表达式与骰子，如 hp-3、hp-2-3、hp-1d4-2、hp+1-5、san+1d3）
     if (next === '+' || next === '-' || next === '＋' || next === '－') {
-      const sign: '+' | '-' = next === '-' || next === '－' ? '-' : '+'
-      pos += 1
-      if (text[pos] === '=') pos += 1
-      while (pos < text.length && /\s/.test(text[pos]!)) pos += 1
-      const rest = text.slice(pos)
-      if (!rest) {
-        throw new DiceError('SYNTAX', `属性「${rawName}${sign}」缺少调整数值或表达式`)
+      const normalizedSign = next === '-' || next === '－' ? '-' : '+'
+      const hasEq = text[pos + 1] === '='
+      const signedSlice = hasEq
+        ? `${normalizedSign}${text.slice(pos + 2)}`
+        : `${normalizedSign}${text.slice(pos + 1)}`
+
+      if (!signedSlice.slice(1).trim()) {
+        throw new DiceError('SYNTAX', `属性「${rawName}${normalizedSign}」缺少调整数值或表达式`)
       }
-      const { result, endPos, rawExpr } = evaluatePrefixExpression(rest, limits, rng)
-      pos += endPos
+
+      const { result, endPos, rawExpr } = evaluatePrefixExpression(
+        signedSlice,
+        { ...limits, maxDiceCount: remainingDiceBudget },
+        rng,
+      )
+      remainingDiceBudget -= result.diceRolled
+      pos += endPos + (hasEq ? 1 : 0)
+
       ops.push({
         kind: 'delta',
         rawName,
         key,
-        sign,
         expr: rawExpr || result.normalizedExpr,
-        delta: sign === '+' ? result.total : -result.total,
+        delta: result.total,
         detail: result.detail,
       })
       continue
@@ -527,6 +565,11 @@ export function sortAndUpsertInit(state: InitState, entry: InitEntry): InitState
       : undefined
 
   const lower = entry.name.toLowerCase()
+  const existed = state.entries.some((e) => e.name.toLowerCase() === lower)
+  if (!existed && state.entries.length >= MAX_INIT_ENTRIES) {
+    throw new DiceError('LIMIT', `先攻列表最多容纳 ${MAX_INIT_ENTRIES} 个单位，请先使用 .init del 或 .init clr 清理。`)
+  }
+
   const nextEntries = state.entries.filter((e) => e.name.toLowerCase() !== lower)
   nextEntries.push(entry)
   nextEntries.sort((a, b) => b.value - a.value)
@@ -570,13 +613,22 @@ export function removeInitEntry(state: InitState, name: string): { state: InitSt
   if (nextEntries.length === 0) {
     return { state: emptyInitState(), removed: true }
   }
+
+  let nextRound = state.round
   let nextTurn = state.turnIndex
-  if (idx < state.turnIndex) nextTurn = Math.max(0, state.turnIndex - 1)
-  else if (nextTurn >= nextEntries.length) nextTurn = 0
+  if (idx < state.turnIndex) {
+    nextTurn = Math.max(0, state.turnIndex - 1)
+  } else if (idx === state.turnIndex && nextTurn >= nextEntries.length) {
+    // 当前行动的最后一位被移除，回合自然回绕至首位并进入下一轮
+    nextTurn = 0
+    nextRound = state.round + 1
+  } else if (nextTurn >= nextEntries.length) {
+    nextTurn = 0
+  }
 
   return {
     state: {
-      round: state.round,
+      round: nextRound,
       turnIndex: nextTurn,
       entries: nextEntries,
     },

@@ -8,7 +8,6 @@ export interface Config {
   max_dice_count: number
   max_dice_sides: number
   max_rounds: number
-  enable_dot_prefix: boolean
   allow_member_clear_init: boolean
 }
 
@@ -18,7 +17,6 @@ export const DEFAULT_CONFIG: Config = {
   max_dice_count: 100,
   max_dice_sides: 10000,
   max_rounds: 20,
-  enable_dot_prefix: true,
   allow_member_clear_init: true,
 }
 
@@ -50,7 +48,7 @@ export const CONFIG_SCHEMA: JsonSchema = {
     max_dice_count: {
       type: 'integer',
       title: '单次最大掷骰数',
-      description: '单个表达式允许掷出的最大骰子总数。',
+      description: '单次指令（含多轮与批量属性调整）允许掷出的最大骰子总数。',
       default: 100,
       minimum: 1,
       maximum: 500,
@@ -70,12 +68,6 @@ export const CONFIG_SCHEMA: JsonSchema = {
       default: 20,
       minimum: 1,
       maximum: 50,
-    },
-    enable_dot_prefix: {
-      type: 'boolean',
-      title: '启用点号前缀触发',
-      description: '允许使用 .r / 。r 等经典点号前缀触发骰娘指令。',
-      default: true,
     },
     allow_member_clear_init: {
       type: 'boolean',
@@ -142,4 +134,22 @@ export function clampInt(value: unknown, fallback: number, min: number, max: num
 export function normalizeCocRule(value: unknown, fallback: CocHouseRule = 0): CocHouseRule {
   const n = clampInt(value, fallback, 0, 5)
   return n as CocHouseRule
+}
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
+
+export function validateCardName(name: string): string | null {
+  const trimmed = name.trim()
+  if (!trimmed) return '角色卡名称不能为空。'
+  if ([...trimmed].length > 24) return '角色卡名称不能超过 24 个字符。'
+  if (CONTROL_CHAR_RE.test(trimmed)) return '角色卡名称不能包含控制字符或换行符。'
+  return null
+}
+
+export function validateDisplayLabel(label: string, kind: string, maxLen: number): string | null {
+  const trimmed = label.trim()
+  if (!trimmed) return `${kind}不能为空。`
+  if ([...trimmed].length > maxLen) return `${kind}不能超过 ${maxLen} 个字符。`
+  if (CONTROL_CHAR_RE.test(trimmed)) return `${kind}不能包含控制字符或换行符。`
+  return null
 }

@@ -3,6 +3,7 @@ import {
   DiceError,
   evaluateStrictExpression,
   rollBonusPenalty,
+  validateExpressionSyntax,
   type DiceLimits,
   type RandomIntFn,
 } from './dice.js'
@@ -30,6 +31,8 @@ export const COC_RULES: Record<CocHouseRule, CocRuleInfo> = {
   4: { id: 4, name: '规则 4', summary: '1-5 且 ≤目标值/10 大成功；96-100 大失败' },
   5: { id: 5, name: '规则 5', summary: '1-2 大成功；96-100 大失败' },
 }
+
+export const MAX_EXPLICIT_TARGET = 1000
 
 const CANONICAL_ALIASES: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['力量', ['力量', 'str', 'strength']],
@@ -87,7 +90,7 @@ for (const [canonical, aliases] of CANONICAL_ALIASES) {
   }
 }
 
-/** 将中文/英文属性与技能别名统一映射为规范键名 */
+/** 将中文/英文属性与技能别名统一映射为规范键名（兼容多词英文如 spot hidden） */
 export function normalizeAttrName(raw: string): string {
   const cleaned = raw.trim().replace(/\s+/g, '')
   if (!cleaned) return ''
@@ -170,6 +173,14 @@ export function judgeCoc7(roll: number, target: number, rule: CocHouseRule): Coc
   return { level: '失败', success: false, isCritical: false, isFumble: false }
 }
 
+function parseBoundedInt(raw: string, label: string, max = MAX_EXPLICIT_TARGET): number {
+  const num = Number(raw)
+  if (!Number.isSafeInteger(num) || num < 0 || num > max) {
+    throw new DiceError('LIMIT', `${label}必须是 0~${max} 之间的整数`)
+  }
+  return num
+}
+
 export interface ParsedCheckQuery {
   bonusPenalty?: { mode: 'b' | 'p'; count: number }
   skillName?: string
@@ -179,7 +190,9 @@ export interface ParsedCheckQuery {
 
 /**
  * 解析 .ra / .rc 参数：
- * 支持 `[b[N]|p[N]] <技能名或数值> [临时目标值]` 与 `<技能名>[+-调整值]`，以及紧贴形式 `.ra侦查`、`.ra b侦查`、`.ra侦查60`
+ * 支持：
+ * - `[b[N]|p[N]] <技能名或数值> [临时目标值]`（含 `b60` / `p50` 紧凑写法、多词英文别名如 `spot hidden`）
+ * - `<技能名>[+-调整值]` 与 `<技能名> <目标值>[+-调整值]`（如 `力量+10`、`侦查 60+10`）
  */
 export function parseCheckQuery(rawArgText: string): ParsedCheckQuery {
   let rest = rawArgText.trim()
@@ -189,26 +202,34 @@ export function parseCheckQuery(rawArgText: string): ParsedCheckQuery {
 
   let bonusPenalty: { mode: 'b' | 'p'; count: number } | undefined
 
-  // 匹配开头的奖励/惩罚骰：b / b2 / p / p2，后接空格、中文或数字（避免误吞 brawl / pow 等英文技能名）
-  const bpMatch = /^([bp])(\d*)(?:\s+|(?=[\u4e00-\u9fa5]))/i.exec(rest)
-  if (bpMatch) {
-    const mode = bpMatch[1]!.toLowerCase() as 'b' | 'p'
-    const count = bpMatch[2] ? Number(bpMatch[2]) : 1
+  // 1. 显式分隔或紧贴中文的奖惩骰前缀：b / b2 / p / p3 后接空白或汉字（不误吞 brawl / pow）
+  const bpSepMatch = /^([bp])(\d*)(?:\s+|(?=[\u4e00-\u9fa5]))/i.exec(rest)
+  if (bpSepMatch) {
+    const mode = bpSepMatch[1]!.toLowerCase() as 'b' | 'p'
+    const count = bpSepMatch[2] ? Number(bpSepMatch[2]) : 1
     if (!Number.isInteger(count) || count < 1 || count > 3) {
       throw new DiceError('LIMIT', '奖励/惩罚骰数量必须在 1~3 之间')
     }
     bonusPenalty = { mode, count }
-    rest = rest.slice(bpMatch[0].length).trim()
+    rest = rest.slice(bpSepMatch[0].length).trim()
     if (!rest) {
       throw new DiceError('SYNTAX', '奖励/惩罚骰后缺少技能名或目标值，例如：.ra b 侦查')
+    }
+  } else {
+    // 2. 紧凑数字目标写法：b60 / p50 / b60+10 / p100-20（至少两位数字，视为 1 枚奖/惩骰 + 目标值）
+    const bpCompactNum = /^([bp])(\d{2,}(?:\s*[+＋\-－]\s*\d+)?)$/i.exec(rest)
+    if (bpCompactNum) {
+      bonusPenalty = { mode: bpCompactNum[1]!.toLowerCase() as 'b' | 'p', count: 1 }
+      rest = bpCompactNum[2]!.trim()
     }
   }
 
   // 情况 1：纯数字或数字±调整值（如 `70`、`70+10`、`65-15`）
-  const numOnly = /^(\d+)\s*(?:([+＋\-－])\s*(\d+))?$/.exec(rest)
+  const numOnly = /^(\d+)(?:\s*([+＋\-－])\s*(\d+))?$/.exec(rest)
   if (numOnly) {
-    const base = Number(numOnly[1])
-    const mod = numOnly[2] ? (numOnly[2] === '-' || numOnly[2] === '－' ? -Number(numOnly[3]) : Number(numOnly[3])) : 0
+    const base = parseBoundedInt(numOnly[1]!, '检定目标值')
+    const modAbs = numOnly[3] ? parseBoundedInt(numOnly[3], '检定调整值') : 0
+    const mod = numOnly[2] ? (numOnly[2] === '-' || numOnly[2] === '－' ? -modAbs : modAbs) : 0
     return {
       ...(bonusPenalty ? { bonusPenalty } : {}),
       modifier: mod,
@@ -216,19 +237,39 @@ export function parseCheckQuery(rawArgText: string): ParsedCheckQuery {
     }
   }
 
-  // 情况 2：技能名 + 可选 ±调整值 + 可选临时目标值（支持空格或紧贴数字，如 `侦查 60`、`侦查60`、`力量+10`、`p2 图书馆 50`）
+  // 情况 2：技能名 + 空格 + 目标值 + 可选 ±调整值（如 `侦查 60`、`侦查 60+10`、`spot hidden 60+10`）
+  const skillSpacedTarget =
+    /^([\u4e00-\u9fa5a-zA-Z_][\u4e00-\u9fa5a-zA-Z_\s]*?)\s+(\d+)(?:\s*([+＋\-－])\s*(\d+))?$/.exec(rest)
+  if (skillSpacedTarget) {
+    const skillName = skillSpacedTarget[1]!.trim()
+    const explicitTarget = parseBoundedInt(skillSpacedTarget[2]!, '检定目标值')
+    const modAbs = skillSpacedTarget[4] ? parseBoundedInt(skillSpacedTarget[4], '检定调整值') : 0
+    const modifier = skillSpacedTarget[3]
+      ? skillSpacedTarget[3] === '-' || skillSpacedTarget[3] === '－'
+        ? -modAbs
+        : modAbs
+      : 0
+    return {
+      ...(bonusPenalty ? { bonusPenalty } : {}),
+      skillName,
+      modifier,
+      explicitTarget,
+    }
+  }
+
+  // 情况 3：技能名 + 可选 ±调整值 + 可选紧贴或空格目标值（如 `侦查`、`侦查60`、`力量+10`、`spot hidden+10`、`侦查+10 60`）
   const skillMatch =
-    /^([\u4e00-\u9fa5a-zA-Z_][\u4e00-\u9fa5a-zA-Z_]*?)(?:\s*([+＋\-－])\s*(\d+))?(?:\s+(\d+)|(\d+))?$/.exec(rest)
+    /^([\u4e00-\u9fa5a-zA-Z_][\u4e00-\u9fa5a-zA-Z_\s]*?)(?:\s*([+＋\-－])\s*(\d+))?(?:\s+(\d+)|(\d+))?$/.exec(rest)
   if (!skillMatch) {
     throw new DiceError('SYNTAX', `无法解析检定参数「${rawArgText.trim()}」，示例：.ra 侦查、.ra 侦查 60、.ra b 力量+10`)
   }
 
   const skillName = skillMatch[1]!.trim()
   const modSign = skillMatch[2]
-  const modVal = skillMatch[3] ? Number(skillMatch[3]) : 0
+  const modVal = skillMatch[3] ? parseBoundedInt(skillMatch[3], '检定调整值') : 0
   const modifier = modSign ? (modSign === '-' || modSign === '－' ? -modVal : modVal) : 0
   const explicitStr = skillMatch[4] ?? skillMatch[5]
-  const explicitTarget = explicitStr !== undefined ? Number(explicitStr) : undefined
+  const explicitTarget = explicitStr !== undefined ? parseBoundedInt(explicitStr, '检定目标值') : undefined
 
   return {
     ...(bonusPenalty ? { bonusPenalty } : {}),
@@ -308,7 +349,7 @@ export function parseSanCheckArgs(rawArgText: string): SanCheckParsed {
   if (!match) {
     throw new DiceError('SYNTAX', '理智检定格式：.sc <成功损失>/<失败损失> [当前SAN]，例如：.sc 1/1d6 或 .sc 0/1d10 65')
   }
-  const explicitSan = match[3] !== undefined ? Number(match[3]) : undefined
+  const explicitSan = match[3] !== undefined ? parseBoundedInt(match[3], '理智值(SAN)') : undefined
   return {
     successExpr: match[1]!,
     failureExpr: match[2]!,
@@ -335,18 +376,23 @@ export function executeSanCheck(params: {
   limits: DiceLimits
   rng?: RandomIntFn
 }): SanCheckResult {
+  // 预先校验成功与失败两条分支的表达式语法与预算，避免成功时掩盖失败分支错误
+  validateExpressionSyntax(params.successExpr, params.limits)
+  validateExpressionSyntax(params.failureExpr, params.limits)
+
   const rng = params.rng ?? cryptoRandomInt
+  const initialSan = Math.max(0, Math.trunc(params.currentSan))
   const roll = rng(1, 100)
-  const success = roll <= params.currentSan
+  const success = roll <= initialSan
   const chosenExpr = success ? params.successExpr : params.failureExpr
   const evaluated = evaluateStrictExpression(chosenExpr, params.limits, rng)
   const loss = Math.max(0, evaluated.total)
-  const newSan = Math.max(0, params.currentSan - loss)
+  const newSan = Math.max(0, initialSan - loss)
 
   return {
     roll,
     success,
-    initialSan: params.currentSan,
+    initialSan,
     loss,
     lossExpr: evaluated.normalizedExpr,
     lossDetail: evaluated.detail,

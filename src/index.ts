@@ -44,6 +44,21 @@ export type {
 } from './service.js'
 export type { CocHouseRule, Config, GroupSettings, InitEntry, InitState, SheetAttrs, UserProfile } from './types.js'
 
+/**
+ * 精准分指令点号前缀正则：
+ * 按每条指令各自的合法紧凑语法分别限定前瞻，避免误拦截 .nn-1 / .ti-84 / .li-ion / .rc1 / .en-US / .r1 / .rar / ... / 。然后 等普通聊天。
+ */
+export const DOT_COMMAND_PATTERN =
+  '^[.。](?:' +
+  '(?:init|pc|nn|coc|dnd|setcoc|en|ti|li|dice)(?=\\s|$)' +
+  '|st(?=\\s|$|[\\u4e00-\\u9fa5])' +
+  '|(?:ra|rc)(?=\\s|$|[\\u4e00-\\u9fa5])' +
+  '|sc(?=\\s|$|\\d+(?:[dD]\\d+)?[/／])' +
+  '|ri(?=\\s|$|[+\\-＋－]\\d|\\d+[dD])' +
+  '|rd(?=\\s|$|\\d+|%|％|[fF](?:(?:kh|kl|dh|dl|k)\\d*)?(?:\\s|$|[+\\-＋－*＊×/／÷](?=\\d|[(（dD])|[(（]))' +
+  '|(?:rh|r)(?=\\s|$|\\d+[dD#＃]|[dD](?:\\d+|%|％|[fF](?:(?:kh|kl|dh|dl|k)\\d*)?(?:\\s|$|[+\\-＋－*＊×/／÷](?=\\d|[(（dD])|[(（]))|[bBpP][1-3]?(?:\\s|$)|[(（])' +
+  ')'
+
 function mapServiceToolOutput(result: unknown): PluginToolResult {
   const res = result as ServiceResult<unknown> | undefined
   if (res && res.ok) {
@@ -222,7 +237,7 @@ export default definePlugin<Config>({
       aliases: ['rd'],
       description: '掷骰检定',
       usage: '/r [表达式] [原因]',
-      handler: ({ session, ctx, argText }) => handleRoll({ session, ctx }, argText),
+      handler: ({ session, ctx, command, argText }) => handleRoll({ session, ctx }, argText, command),
     },
     rh: {
       description: '暗骰并私聊发结果',
@@ -314,12 +329,11 @@ export default definePlugin<Config>({
 
   regex: [
     {
-      pattern: '^[.。](rh|ra|rc|rd|ri|r|st|sc|init|nn|pc|coc|dnd|setcoc|en|ti|li|dice)(?=\\s|$|\\d|[+\\-(#\\u4e00-\\u9fa5])',
+      pattern: DOT_COMMAND_PATTERN,
       flags: 'i',
       block: true,
       handler({ session, ctx, match }) {
-        if (!ctx.config.enable_dot_prefix) return
-        const cmd = match[1]
+        const cmd = match[0].slice(1)
         if (!cmd) return
         const rawAfter = session.content.slice(match[0].length)
         return dispatchDotCommand({ session, ctx }, cmd, rawAfter)

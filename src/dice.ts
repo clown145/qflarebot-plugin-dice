@@ -67,20 +67,27 @@ const DEFAULT_MAX_EXPR_LENGTH = 120
 const DEFAULT_MAX_AST_DEPTH = 16
 const DEFAULT_MAX_AST_NODES = 64
 const DETAIL_INLINE_LIMIT = 15
+const MAX_UINT32_RANGE = 0x1_0000_0000
+
+function normalizeZero(n: number): number {
+  return n === 0 ? 0 : n
+}
 
 /** 使用 Web Crypto 拒绝采样生成 [min, max] 均匀随机整数，无取模偏差 */
 export function cryptoRandomInt(min: number, max: number): number {
   const low = Math.trunc(min)
   const high = Math.trunc(max)
-  if (high <= low) return low
+  if (high <= low) return normalizeZero(low)
   const range = high - low + 1
-  const maxUint32 = 0x1_0000_0000
-  const limit = maxUint32 - (maxUint32 % range)
+  if (!Number.isSafeInteger(range) || range > MAX_UINT32_RANGE) {
+    throw new DiceError('LIMIT', '随机范围超过 32 位安全上限')
+  }
+  const limit = MAX_UINT32_RANGE - (MAX_UINT32_RANGE % range)
   const buf = new Uint32Array(1)
   for (;;) {
     crypto.getRandomValues(buf)
     const val = buf[0]!
-    if (val < limit) return low + (val % range)
+    if (val < limit) return normalizeZero(low + (val % range))
   }
 }
 
@@ -169,6 +176,13 @@ function isWhitespace(ch: string | undefined): boolean {
   return ch !== undefined && /\s/.test(ch)
 }
 
+/** 判断 dF / df 之后的字符是否合法（非字母，或合法留弃修饰符 kh/kl/dh/dl/k） */
+function isValidFudgeTail(src: string, idxAfterF: number): boolean {
+  const ch = src[idxAfterF]
+  if (!isAsciiLetter(ch)) return true
+  return /^(?:kh|kl|dh|dl|k)(?![a-zA-Z])/i.test(src.slice(idxAfterF))
+}
+
 /** 判断文本开头是否应作为骰子/算术表达式解析，而非纯掷骰原因 */
 export function startsWithDiceExpression(text: string): boolean {
   const trimmed = text.trimStart()
@@ -183,7 +197,7 @@ export function startsWithDiceExpression(text: string): boolean {
       return true
     }
     if (next.toLowerCase() === 'f') {
-      return !isAsciiLetter(trimmed[2])
+      return isValidFudgeTail(trimmed, 2)
     }
     return !isAsciiLetter(next)
   }
@@ -239,16 +253,19 @@ class ExpressionParser {
   }
 
   private consumeDiceBudget(count: number): void {
-    if (count < 1 || count > this.limits.maxDiceCount) {
-      throw new DiceError('LIMIT', `单次骰子数量必须在 1~${this.limits.maxDiceCount} 之间`)
+    if (count < 1) {
+      throw new DiceError('LIMIT', '骰子数量必须至少为 1')
+    }
+    if (this.limits.maxDiceCount <= 0 || count > this.limits.maxDiceCount) {
+      throw new DiceError('LIMIT', `单次指令总骰子数量超过上限（最多 ${Math.max(0, this.limits.maxDiceCount)} 枚）`)
     }
     this.diceBudgetUsed += count
     if (this.diceBudgetUsed > this.limits.maxDiceCount) {
-      throw new DiceError('LIMIT', `表达式总骰子数量超过上限（最多 ${this.limits.maxDiceCount} 枚）`)
+      throw new DiceError('LIMIT', `单次指令总骰子数量超过上限（最多 ${this.limits.maxDiceCount} 枚）`)
     }
   }
 
-  parsePrefix(options: { allowTrailingAscii?: boolean } = {}): { ast: AstNode; endPos: number } {
+  parsePrefix(options: { allowTrailingAscii?: boolean } = {}): { ast: AstNode; endPos: number; diceCount: number } {
     this.skipSpaces()
     const ast = this.parseAddSub(1)
     const endPos = this.pos
@@ -274,16 +291,16 @@ class ExpressionParser {
     }
     this.pos = saved
 
-    return { ast, endPos }
+    return { ast, endPos, diceCount: this.diceBudgetUsed }
   }
 
-  parseFull(): AstNode {
-    const { ast, endPos } = this.parsePrefix()
+  parseFull(): { ast: AstNode; diceCount: number } {
+    const { ast, endPos, diceCount } = this.parsePrefix()
     const trailing = this.src.slice(endPos).trim()
     if (trailing) {
       throw new DiceError('SYNTAX', `表达式包含多余内容：${trailing}`)
     }
-    return ast
+    return { ast, diceCount }
   }
 
   private parseAddSub(depth: number): AstNode {
@@ -370,14 +387,14 @@ class ExpressionParser {
       const next = this.peek()
       if (next !== undefined && next.toLowerCase() === 'd') {
         const afterD = this.peek(1)
-        // 允许 3d6 / 3d% / 3dF / 3d / 3d+1 / 3d 原因，但不把 3days 当骰子
+        // 允许 3d6 / 3d% / 3dF / 3dFkh2 / 3d / 3d+1 / 3d 原因，但不把 3days 当骰子
         const isValidAfterD =
           afterD === undefined ||
           isDigit(afterD) ||
           afterD === '%' ||
           isWhitespace(afterD) ||
           '+-*/)#'.includes(afterD) ||
-          (afterD.toLowerCase() === 'f' && !isAsciiLetter(this.peek(2))) ||
+          (afterD.toLowerCase() === 'f' && isValidFudgeTail(this.src, this.pos + 2)) ||
           !isAsciiLetter(afterD)
         if (isValidAfterD) {
           return this.parseDiceAfterCount(num, depth)
@@ -431,7 +448,7 @@ class ExpressionParser {
     this.allocNode(depth)
 
     const next = this.peek()
-    if (next !== undefined && next.toLowerCase() === 'f' && !isAsciiLetter(this.peek(1))) {
+    if (next !== undefined && next.toLowerCase() === 'f' && isValidFudgeTail(this.src, this.pos + 1)) {
       this.pos += 1
       const modifier = this.parseKeepDrop(count)
       return modifier ? { kind: 'fudge', count, modifier } : { kind: 'fudge', count }
@@ -491,10 +508,10 @@ class ExpressionParser {
       if (modCount < 1 || modCount > diceCount) {
         throw new DiceError('LIMIT', `保留骰子数量（${modCount}）必须在 1~${diceCount} 之间`)
       }
-    } else {
-      if (modCount < 1 || modCount >= diceCount) {
-        throw new DiceError('LIMIT', `舍弃骰子数量（${modCount}）必须在 1~${diceCount - 1} 之间`)
-      }
+    } else if (diceCount <= 1) {
+      throw new DiceError('LIMIT', '舍弃数量必须小于骰子个数（单枚骰子无法舍弃）')
+    } else if (modCount < 1 || modCount >= diceCount) {
+      throw new DiceError('LIMIT', `舍弃骰子数量（${modCount}）必须在 1~${diceCount - 1} 之间`)
     }
 
     return { mode, count: modCount }
@@ -572,7 +589,7 @@ interface EvalStep {
 function evaluateAst(node: AstNode, rng: RandomIntFn, parentPrec = 0): EvalStep {
   switch (node.kind) {
     case 'number':
-      return { value: node.value, detail: String(node.value), diceRolled: 0, isAtomic: true }
+      return { value: normalizeZero(node.value), detail: String(node.value), diceRolled: 0, isAtomic: true }
 
     case 'dice': {
       const rolls: number[] = []
@@ -580,7 +597,7 @@ function evaluateAst(node: AstNode, rng: RandomIntFn, parentPrec = 0): EvalStep 
         rolls.push(rng(1, node.sides))
       }
       const { kept, dropped } = applyKeepDrop(rolls, node.modifier)
-      const total = kept.reduce((acc, v) => acc + v, 0)
+      const total = normalizeZero(kept.reduce((acc, v) => acc + v, 0))
 
       let detail: string
       if (node.count === 1 && !node.modifier) {
@@ -608,7 +625,7 @@ function evaluateAst(node: AstNode, rng: RandomIntFn, parentPrec = 0): EvalStep 
         rolls.push(rng(-1, 1))
       }
       const { kept, dropped } = applyKeepDrop(rolls, node.modifier)
-      const total = kept.reduce((acc, v) => acc + v, 0)
+      const total = normalizeZero(kept.reduce((acc, v) => acc + v, 0))
       let detail: string
       if (rolls.length <= DETAIL_INLINE_LIMIT) {
         const keptStr = kept.map(formatFudgeVal).join(', ')
@@ -634,7 +651,7 @@ function evaluateAst(node: AstNode, rng: RandomIntFn, parentPrec = 0): EvalStep 
 
     case 'unary': {
       const inner = evaluateAst(node.operand, rng, 3)
-      const value = node.op === '-' ? -inner.value : inner.value
+      const value = normalizeZero(node.op === '-' ? -inner.value : inner.value)
       return {
         value,
         detail: `${node.op}${inner.detail}`,
@@ -663,6 +680,7 @@ function evaluateAst(node: AstNode, rng: RandomIntFn, parentPrec = 0): EvalStep 
           value = Math.trunc(left.value / right.value)
           break
       }
+      value = normalizeZero(value)
       if (!Number.isSafeInteger(value)) {
         throw new DiceError('LIMIT', '计算结果超出安全整数范围')
       }
@@ -678,7 +696,17 @@ function evaluateAst(node: AstNode, rng: RandomIntFn, parentPrec = 0): EvalStep 
   }
 }
 
-/** 仅解析并求值纯骰子/算术表达式（不允许尾随原因），适用于 .sc / .st 增减等内部表达式 */
+/** 仅校验纯表达式语法与预算（不掷骰），返回表达式内包含的骰子数 */
+export function validateExpressionSyntax(expr: string, limits: DiceLimits): number {
+  const trimmed = expr.trim()
+  if (!trimmed) {
+    throw new DiceError('SYNTAX', '骰子表达式不能为空')
+  }
+  const parser = new ExpressionParser(trimmed, limits)
+  return parser.parseFull().diceCount
+}
+
+/** 仅解析并求值纯骰子/算术表达式（不允许尾随原因），适用于 .sc / dice.sheet 增减等内部表达式 */
 export function evaluateStrictExpression(
   expr: string,
   limits: DiceLimits,
@@ -689,11 +717,11 @@ export function evaluateStrictExpression(
     throw new DiceError('SYNTAX', '骰子表达式不能为空')
   }
   const parser = new ExpressionParser(trimmed, limits)
-  const ast = parser.parseFull()
+  const { ast } = parser.parseFull()
   const normalizedExpr = formatAst(ast)
   const step = evaluateAst(ast, rng)
   return {
-    total: step.value,
+    total: normalizeZero(step.value),
     detail: step.detail,
     normalizedExpr,
     diceRolled: step.diceRolled,
@@ -712,7 +740,7 @@ export function evaluatePrefixExpression(
   const step = evaluateAst(ast, rng)
   return {
     result: {
-      total: step.value,
+      total: normalizeZero(step.value),
       detail: step.detail,
       normalizedExpr,
       diceRolled: step.diceRolled,
@@ -743,21 +771,34 @@ export function evaluateRollInput(
   let ast: AstNode
   let rawExpr: string
   let reason: string
+  let dicePerRound: number
 
   if (!rest) {
     ast = { kind: 'dice', count: 1, sides: limits.defaultSides }
     rawExpr = `1d${limits.defaultSides}`
     reason = ''
+    dicePerRound = 1
   } else if (!startsWithDiceExpression(rest)) {
     ast = { kind: 'dice', count: 1, sides: limits.defaultSides }
     rawExpr = `1d${limits.defaultSides}`
     reason = rest
+    dicePerRound = 1
   } else {
     const parser = new ExpressionParser(rest, limits)
     const parsed = parser.parsePrefix()
     ast = parsed.ast
     rawExpr = rest.slice(0, parsed.endPos).trim()
     reason = rest.slice(parsed.endPos).trim()
+    dicePerRound = parsed.diceCount
+  }
+
+  // 全局总骰数预算保护：跨多轮累加也不得超过单次最大骰子数，防止 N#MdS 放大攻击
+  const totalDiceRequired = dicePerRound * roundCount
+  if (totalDiceRequired > limits.maxDiceCount) {
+    throw new DiceError(
+      'LIMIT',
+      `多轮总骰子数量（${totalDiceRequired} 枚）超过单次上限（最多 ${limits.maxDiceCount} 枚）`,
+    )
   }
 
   const normalizedExpr = formatAst(ast)
@@ -765,7 +806,7 @@ export function evaluateRollInput(
   for (let i = 0; i < roundCount; i++) {
     const step = evaluateAst(ast, rng)
     rounds.push({
-      total: step.value,
+      total: normalizeZero(step.value),
       detail: step.detail,
       normalizedExpr,
       diceRolled: step.diceRolled,
@@ -773,7 +814,16 @@ export function evaluateRollInput(
   }
 
   const totals = rounds.map((r) => r.total)
-  const total = rounds.length === 1 ? rounds[0]!.total : totals.reduce((a, b) => a + b, 0)
+  let total = rounds.length === 1 ? rounds[0]!.total : 0
+  if (rounds.length > 1) {
+    for (const val of totals) {
+      total += val
+      if (!Number.isSafeInteger(total)) {
+        throw new DiceError('LIMIT', '多轮结果总和超出安全整数范围')
+      }
+    }
+    total = normalizeZero(total)
+  }
 
   return {
     expression: rawExpr,
