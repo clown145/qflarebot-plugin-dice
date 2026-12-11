@@ -398,7 +398,7 @@ export function createDiceService(ctx: PluginContext<Config>): DiceService {
             }
             const evalRes = evaluateStrictExpression(
               expr,
-              { ...limits, maxDiceCount: remainingDiceBudget },
+              { ...limits, remainingDiceBudget },
               rng,
             )
             remainingDiceBudget -= evalRes.diceRolled

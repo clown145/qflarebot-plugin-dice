@@ -199,8 +199,23 @@ export function parseCheckQuery(rawArgText: string): ParsedCheckQuery {
   if (!rest) {
     throw new DiceError('SYNTAX', '请指定技能名或目标值，例如：.ra 侦查、.ra 侦查 60、.ra b 侦查、.ra 力量+10')
   }
+  if (rest.length > 200) {
+    throw new DiceError('LIMIT', '检定参数过长（最多 200 字符）')
+  }
 
   let bonusPenalty: { mode: 'b' | 'p'; count: number } | undefined
+
+  // 0. 单独的 b / b1~b3 / p / p1~p3 或单数字超限 b0 / b4~b9，不得落入「技能名 b + 目标值」误解析
+  const bpBare = /^([bp])(\d)?$/i.exec(rest)
+  if (bpBare) {
+    if (bpBare[2] !== undefined) {
+      const n = Number(bpBare[2])
+      if (n < 1 || n > 3) {
+        throw new DiceError('LIMIT', `奖励/惩罚骰数量必须在 1~3 之间；若要对个位数目标值投奖惩骰请加空格，例如：.ra ${bpBare[1]!.toLowerCase()} ${n}`)
+      }
+    }
+    throw new DiceError('SYNTAX', '奖励/惩罚骰后缺少技能名或目标值，例如：.ra b 侦查 或 .ra b60')
+  }
 
   // 1. 显式分隔或紧贴中文的奖惩骰前缀：b / b2 / p / p3 后接空白或汉字（不误吞 brawl / pow）
   const bpSepMatch = /^([bp])(\d*)(?:\s+|(?=[\u4e00-\u9fa5]))/i.exec(rest)
@@ -237,9 +252,9 @@ export function parseCheckQuery(rawArgText: string): ParsedCheckQuery {
     }
   }
 
-  // 情况 2：技能名 + 空格 + 目标值 + 可选 ±调整值（如 `侦查 60`、`侦查 60+10`、`spot hidden 60+10`）
+  // 情况 2：技能名 + 空格 + 目标值 + 可选 ±调整值（严格不重叠词组，避免回溯 ReDoS）
   const skillSpacedTarget =
-    /^([\u4e00-\u9fa5a-zA-Z_][\u4e00-\u9fa5a-zA-Z_\s]*?)\s+(\d+)(?:\s*([+＋\-－])\s*(\d+))?$/.exec(rest)
+    /^([\u4e00-\u9fa5a-zA-Z_]+(?:\s+[\u4e00-\u9fa5a-zA-Z_]+)*)\s+(\d+)(?:\s*([+＋\-－])\s*(\d+))?$/.exec(rest)
   if (skillSpacedTarget) {
     const skillName = skillSpacedTarget[1]!.trim()
     const explicitTarget = parseBoundedInt(skillSpacedTarget[2]!, '检定目标值')
@@ -257,9 +272,9 @@ export function parseCheckQuery(rawArgText: string): ParsedCheckQuery {
     }
   }
 
-  // 情况 3：技能名 + 可选 ±调整值 + 可选紧贴或空格目标值（如 `侦查`、`侦查60`、`力量+10`、`spot hidden+10`、`侦查+10 60`）
+  // 情况 3：技能名 + 可选 ±调整值 + 可选紧贴或空格目标值（严格不重叠词组，避免回溯 ReDoS）
   const skillMatch =
-    /^([\u4e00-\u9fa5a-zA-Z_][\u4e00-\u9fa5a-zA-Z_\s]*?)(?:\s*([+＋\-－])\s*(\d+))?(?:\s+(\d+)|(\d+))?$/.exec(rest)
+    /^([\u4e00-\u9fa5a-zA-Z_]+(?:\s+[\u4e00-\u9fa5a-zA-Z_]+)*)(?:\s*([+＋\-－])\s*(\d+))?(?:\s+(\d+)|(\d+))?$/.exec(rest)
   if (!skillMatch) {
     throw new DiceError('SYNTAX', `无法解析检定参数「${rawArgText.trim()}」，示例：.ra 侦查、.ra 侦查 60、.ra b 力量+10`)
   }

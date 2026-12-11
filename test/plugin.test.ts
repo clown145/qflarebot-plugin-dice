@@ -177,6 +177,26 @@ describe('角色卡、多卡切换、昵称与 COC7 完整流程（真实 SQLite
     expect(nnClr.replies[0]).toContain('原名')
   })
 
+  it('.st 在未落库的「默认」卡上同样受单用户 20 张角色卡上限约束，无法绕过建出第 21 张卡', async () => {
+    const h = await setupHarness()
+    cleanups.push(h.close)
+    const sessionOpt: MockSessionOptions = { scene: 'group', targetId: 'g-quota', userId: 'u-quota', userName: '卡主' }
+
+    for (let i = 1; i <= MAX_CARDS_PER_USER; i++) {
+      const created = await runCommand(plugin, 'pc', `new 角色${i}`, { ctx: h.ctx, session: sessionOpt })
+      expect(created.replies[0]).toContain(`角色${i}`)
+    }
+
+    // 切回从未落库过的「默认」卡后尝试 .st 写入，必须被 20 卡配额拦截
+    await runCommand(plugin, 'pc', 'tag 默认', { ctx: h.ctx, session: sessionOpt })
+    const blockedSt = await runCommand(plugin, 'st', '力量60', { ctx: h.ctx, session: sessionOpt })
+    expect(blockedSt.replies[0]).toContain(`最多创建 ${MAX_CARDS_PER_USER} 张角色卡`)
+
+    // .st clr 也不会借机写入第 21 张空卡
+    const clrUnsaved = await runCommand(plugin, 'st', 'clr', { ctx: h.ctx, session: sessionOpt })
+    expect(clrUnsaved.replies[0]).toContain('本就为空')
+  })
+
   it('支持 /rd 100 一致性、/dice 帮助、/dice default 与异常上抛（不暴露底层 SQLite 错误）', async () => {
     const h = await setupHarness()
     cleanups.push(h.close)
@@ -184,6 +204,15 @@ describe('角色卡、多卡切换、昵称与 COC7 完整流程（真实 SQLite
 
     const rdBare = await runCommand(plugin, 'rd', '100', { ctx: h.ctx, session: grp })
     expect(rdBare.replies[0]).toContain('1d100 =')
+
+    const rdArith = await runCommand(plugin, 'rd', '20+3', { ctx: h.ctx, session: grp })
+    expect(rdArith.replies[0]).toContain('1d20+3 =')
+
+    const rdMultiSpaced = await runCommand(plugin, 'rd', '3 # 1d6', { ctx: h.ctx, session: grp })
+    expect(rdMultiSpaced.replies[0]).toContain('3 轮掷骰（1d6）')
+
+    const enEvil = await runCommand(plugin, 'en', 'a' + ' '.repeat(5000) + '!', { ctx: h.ctx, session: grp })
+    expect(enEvil.replies[0]).toContain('过长')
 
     const help = await runCommand(plugin, 'dice', '', { ctx: h.ctx, session: grp })
     expect(help.replies[0]).toContain('TRPG 跑团骰娘')
@@ -518,13 +547,14 @@ describe('Services 与 core.tools (Agent 集成与配额/错误处理)', () => {
     expect(adjOut.attributes['生命']).toBe(7)
     expect(adjOut.attributes['理智']).toBe(61)
 
-    // adjust 跨多属性总骰数超限拦截
+    // adjust 跨多属性总骰数超限拦截，且报错展示配置上限（最多 100 枚）
     const overBudget = await invokeDeclaredTool(h.ctx, 'sheet', {
       action: 'adjust',
       attributes: { hp: '+60d6', san: '+50d6' },
     })
     expect(overBudget.status).toBe('failed')
     expect(overBudget.error?.code).toBe('DICE_LIMIT')
+    expect(overBudget.error?.message).toContain('最多 100 枚')
 
     // 超大字符串整数拒绝
     const unsafeInt = await invokeDeclaredTool(h.ctx, 'sheet', {

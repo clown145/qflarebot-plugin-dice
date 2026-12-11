@@ -15,6 +15,8 @@ export interface DiceLimits {
   maxDiceCount: number
   maxDiceSides: number
   maxRounds: number
+  /** 批量调用（如 .st / dice.sheet）中剩余可用的全局骰子预算；缺省等于 maxDiceCount */
+  remainingDiceBudget?: number
   maxExprLength?: number
   maxAstDepth?: number
   maxAstNodes?: number
@@ -225,6 +227,7 @@ class ExpressionParser {
       maxDiceCount: limits.maxDiceCount,
       maxDiceSides: limits.maxDiceSides,
       maxRounds: limits.maxRounds,
+      remainingDiceBudget: limits.remainingDiceBudget ?? limits.maxDiceCount,
       maxExprLength: limits.maxExprLength ?? DEFAULT_MAX_EXPR_LENGTH,
       maxAstDepth: limits.maxAstDepth ?? DEFAULT_MAX_AST_DEPTH,
       maxAstNodes: limits.maxAstNodes ?? DEFAULT_MAX_AST_NODES,
@@ -256,13 +259,11 @@ class ExpressionParser {
     if (count < 1) {
       throw new DiceError('LIMIT', '骰子数量必须至少为 1')
     }
-    if (this.limits.maxDiceCount <= 0 || count > this.limits.maxDiceCount) {
-      throw new DiceError('LIMIT', `单次指令总骰子数量超过上限（最多 ${Math.max(0, this.limits.maxDiceCount)} 枚）`)
-    }
-    this.diceBudgetUsed += count
-    if (this.diceBudgetUsed > this.limits.maxDiceCount) {
+    const available = this.limits.remainingDiceBudget
+    if (available <= 0 || count > available || this.diceBudgetUsed + count > available) {
       throw new DiceError('LIMIT', `单次指令总骰子数量超过上限（最多 ${this.limits.maxDiceCount} 枚）`)
     }
+    this.diceBudgetUsed += count
   }
 
   parsePrefix(options: { allowTrailingAscii?: boolean } = {}): { ast: AstNode; endPos: number; diceCount: number } {

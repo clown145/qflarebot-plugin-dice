@@ -490,7 +490,7 @@ export function parseAndEvalStOperations(
 
       const { result, endPos, rawExpr } = evaluatePrefixExpression(
         signedSlice,
-        { ...limits, maxDiceCount: remainingDiceBudget },
+        { ...limits, remainingDiceBudget },
         rng,
       )
       remainingDiceBudget -= result.diceRolled

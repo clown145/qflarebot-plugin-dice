@@ -43,6 +43,7 @@ import {
   getSheet,
   listSheetCards,
   MAX_ATTRS_PER_CARD,
+  MAX_CARDS_PER_USER,
   parseAndEvalStOperations,
   removeInitEntry,
   sortAndUpsertInit,
@@ -109,7 +110,10 @@ function handleKnownError(env: HandlerEnv, err: unknown, action: string): string
 
 function normalizeRdArgText(argText: string, command: string): string {
   const trimmed = argText.trim()
-  if (command.toLowerCase() === 'rd' && /^(\d+)(?=\s|$|[\u4e00-\u9fa5])/.test(trimmed)) {
+  if (
+    command.toLowerCase() === 'rd' &&
+    /^(\d+)(?!\s*[#＃])(?=\s|$|[+\-＋－*＊×/／÷\u4e00-\u9fa5])/.test(trimmed)
+  ) {
     return `1d${trimmed}`
   }
   return trimmed
@@ -281,7 +285,10 @@ export async function handleSkillGrowth(env: HandlerEnv, argText: string): Promi
     if (!trimmed) {
       return '❌ 请指定要成长的技能，例如：.en 侦查 或 .en 侦查 60'
     }
-    const match = /^([\u4e00-\u9fa5a-zA-Z_][\u4e00-\u9fa5a-zA-Z_\s]*?)(?:\s+(\d+)|(\d+))?$/.exec(trimmed)
+    if (trimmed.length > 200) {
+      return '❌ 技能成长参数过长（最多 200 字符）'
+    }
+    const match = /^([\u4e00-\u9fa5a-zA-Z_]+(?:\s+[\u4e00-\u9fa5a-zA-Z_]+)*)(?:\s+(\d+)|(\d+))?$/.exec(trimmed)
     if (!match) {
       return '❌ 技能成长格式：.en <技能名> [当前值]，例如：.en 侦查 或 .en 侦查 60'
     }
@@ -399,7 +406,8 @@ export async function handleSheet(env: HandlerEnv, argText: string): Promise<str
   try {
     const trimmed = argText.trim()
     const { scopeId, displayName, activeCard } = await resolveActorContext(env)
-    const sheet = (await getSheet(env.ctx.db, scopeId, env.session.userId, activeCard)) ?? {}
+    const existingSheet = await getSheet(env.ctx.db, scopeId, env.session.userId, activeCard)
+    const sheet = existingSheet ?? {}
 
     if (!trimmed || /^(show|list)$/i.test(trimmed)) {
       return formatSheetAttributes(activeCard, sheet)
@@ -433,8 +441,19 @@ export async function handleSheet(env: HandlerEnv, argText: string): Promise<str
     }
 
     if (/^(?:clr|clear)$/i.test(trimmed)) {
+      if (existingSheet === null) {
+        return `🧹 角色卡「${activeCard}」本就为空。`
+      }
       await upsertSheet(env.ctx.db, scopeId, env.session.userId, activeCard, {})
       return `🧹 已清空角色卡「${activeCard}」的全部属性。`
+    }
+
+    // 若当前激活卡尚未落库（如切回未保存的「默认」卡），同样受单用户 20 张卡配额限制
+    if (existingSheet === null) {
+      const cards = await listSheetCards(env.ctx.db, scopeId, env.session.userId)
+      if (cards.length >= MAX_CARDS_PER_USER) {
+        throw new DiceError('LIMIT', `每个会话最多创建 ${MAX_CARDS_PER_USER} 张角色卡，请先删除不需要的卡。`)
+      }
     }
 
     const group = await getGroupSettings(env.ctx.db, scopeId)

@@ -302,6 +302,29 @@ describe('COC7 规则、理智、成长、先攻与人物生成', () => {
     expect(() => parseCheckQuery('9999')).toThrow(/0~1000/)
     expect(() => parseSanCheckArgs('1/1d6 9999')).toThrow(/0~1000/)
 
+    // 单独的 b / b2 / p / p3 与单数字 b5 / b0 不应落入「技能名 b」误解析
+    expect(() => parseCheckQuery('b')).toThrow(/缺少技能名或目标值/)
+    expect(() => parseCheckQuery('b2')).toThrow(/缺少技能名或目标值/)
+    expect(() => parseCheckQuery('p')).toThrow(/缺少技能名或目标值/)
+    expect(() => parseCheckQuery('p3')).toThrow(/缺少技能名或目标值/)
+    expect(() => parseCheckQuery('b5')).toThrow(/必须在 1~3 之间/)
+    expect(() => parseCheckQuery('b0')).toThrow(/必须在 1~3 之间/)
+    expect(parseCheckQuery('b 5')).toEqual({
+      bonusPenalty: { mode: 'b', count: 1 },
+      modifier: 0,
+      explicitTarget: 5,
+    })
+
+    // 非重叠词组正则与长度上限防 ReDoS：线性时间内完成（< 5 ms）
+    const evilShort = 'a' + ' '.repeat(150) + '!'
+    const evilLong = 'a' + ' '.repeat(5000) + '!'
+    const t0 = performance.now()
+    expect(() => parseCheckQuery(evilShort)).toThrow(DiceError)
+    expect(() => parseCheckQuery(evilLong)).toThrow(/过长/)
+    const nonOverlapRe = /^([\u4e00-\u9fa5a-zA-Z_]+(?:\s+[\u4e00-\u9fa5a-zA-Z_]+)*)\s+(\d+)(?:\s*([+＋\-－])\s*(\d+))?$/
+    expect(nonOverlapRe.test(evilLong)).toBe(false)
+    expect(performance.now() - t0).toBeLessThan(5)
+
     const chk = executeCocCheck({
       skillLabel: '侦查',
       canonicalSkill: '侦查',
@@ -432,8 +455,8 @@ describe('COC7 规则、理智、成长、先攻与人物生成', () => {
     expect(opsCompound[2]).toMatchObject({ kind: 'delta', key: '魔法', delta: -2 })
     expect(opsCompound[3]).toMatchObject({ kind: 'delta', key: '幸运', delta: -4 })
 
-    // 跨多属性共享全局骰数预算
-    expect(() => parseAndEvalStOperations('a+60d6 b+50d6', DEFAULT_LIMITS, () => 1)).toThrow(/总骰子数量/)
+    // 跨多属性共享全局骰数预算，报错应展示配置上限（最多 100 枚）而非剩余值
+    expect(() => parseAndEvalStOperations('a+60d6 b+50d6', DEFAULT_LIMITS, () => 1)).toThrow(/最多 100 枚/)
   })
 
   it('先攻移除当前最后一位时自动进入下一轮，并限制最多 50 个单位', () => {
