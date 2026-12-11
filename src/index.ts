@@ -3,7 +3,6 @@ import { dispatchCommand } from './handlers.js'
 import {
   createDiceService,
   type CheckToolInput,
-  type DiceService,
   type RollToolInput,
   type ServiceResult,
   type SheetToolInput,
@@ -24,7 +23,7 @@ export type {
 } from './service.js'
 export type { CocHouseRule, Config, GroupSettings, InitEntry, InitState, SheetAttrs, UserProfile } from './types.js'
 
-const FUDGE_TAIL = 'f(?:(?:kh|kl|dh|dl|k)\\d*)?(?:\\s|$|[+\\-＋－*＊×/／÷](?=\\d|[(（d])|[(（])'
+const FUDGE_TAIL = 'f(?:(?:kh|kl|dh|dl|k)\\d*)?(?:\\s|$|[+\\-＋－*＊×/／÷](?=\\d|[(（]|d(?:[\\d%％]|(?![a-z]))))'
 
 /** 精准分指令点号前缀正则（flags: 'i'）：按各指令合法紧凑语法限定前瞻，避免误拦截日常聊天 */
 const DOT_COMMAND_PATTERN =
@@ -33,7 +32,7 @@ const DOT_COMMAND_PATTERN =
   '|(?:st|ra|rc)(?=\\s|$|[\\u4e00-\\u9fa5])' +
   '|sc(?=\\s|$|\\d+(?:d\\d+)?[/／])' +
   '|ri(?=\\s|$|[+\\-＋－]\\d|\\d+d)' +
-  `|rd(?=\\s|$|\\d+(?:[d#＃]|(?!\\s*[#＃])(?:\\s|$|[+\\-＋－*＊×/／÷\\u4e00-\\u9fa5]))|[%％]|${FUDGE_TAIL})` +
+  `|rd(?=\\s|$|\\d+(?:[d#＃\\s]|$|[+\\-＋－*＊×/／÷\\u4e00-\\u9fa5])|[%％]|${FUDGE_TAIL})` +
   `|(?:rh|r)(?=\\s|$|\\d+[d#＃]|d(?:\\d+|[%％]|${FUDGE_TAIL})|[bp][1-3]?(?:\\s|$)|[(（])` +
   ')'
 

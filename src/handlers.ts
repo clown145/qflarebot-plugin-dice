@@ -88,7 +88,7 @@ export function normalizeRdArgText(rawArgText: string): string {
   if (!trimmed) return ''
   const norm = normalizeOps(trimmed)
   if (/^\d+\s*#/.test(norm)) return trimmed
-  if (/^(?:\d+(?=\s|$|[+\-*/\u4e00-\u9fa5])|%|f(?:(?:kh|kl|dh|dl|k)\d*)?(?=\s|$|[+\-*/(]))/i.test(norm)) {
+  if (/^(?:\d+(?=\s|$|[+\-*/\u4e00-\u9fa5])|%|f(?:(?:kh|kl|dh|dl|k)\d*)?(?=\s|$|[+\-*/]))/i.test(norm)) {
     return `1d${trimmed}`
   }
   return trimmed

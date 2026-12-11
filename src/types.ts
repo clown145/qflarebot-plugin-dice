@@ -162,6 +162,11 @@ export function normalizeCocRule(value: unknown, fallback: CocHouseRule = 0): Co
 }
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
+const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+export function isReservedObjectKey(key: string): boolean {
+  return RESERVED_OBJECT_KEYS.has(key)
+}
 
 export function validateDisplayLabel(label: string, kind: string, maxLen: number): string | null {
   const trimmed = label.trim()

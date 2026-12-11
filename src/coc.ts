@@ -174,19 +174,19 @@ export function parseCheckQuery(rawArgText: string): ParsedCheckQuery {
     throw new DiceError('SYNTAX', '奖励/惩罚骰后缺少技能名或目标值，例如：.ra b 侦查 或 .ra b60')
   }
 
-  const bpSep = /^([bp])(\d*)(?:\s+|(?=[\u4e00-\u9fa5]))/i.exec(rest)
-  if (bpSep) {
-    const count = bpSep[2] ? Number(bpSep[2]) : 1
-    if (!Number.isInteger(count) || count < 1 || count > 3) {
-      throw new DiceError('LIMIT', '奖励/惩罚骰数量必须在 1~3 之间')
-    }
-    bonusPenalty = { mode: bpSep[1]!.toLowerCase() as 'b' | 'p', count }
-    rest = rest.slice(bpSep[0].length).trim()
+  const bpCompact = /^([bp])(\d{2,}(?:\s*[+-]\s*\d+)?)$/i.exec(rest)
+  if (bpCompact) {
+    bonusPenalty = { mode: bpCompact[1]!.toLowerCase() as 'b' | 'p', count: 1 }
+    rest = bpCompact[2]!.trim()
   } else {
-    const bpCompact = /^([bp])(\d{2,}(?:\s*[+-]\s*\d+)?)$/i.exec(rest)
-    if (bpCompact) {
-      bonusPenalty = { mode: bpCompact[1]!.toLowerCase() as 'b' | 'p', count: 1 }
-      rest = bpCompact[2]!.trim()
+    const bpSep = /^([bp])(\d*)(?:\s+|(?=[\u4e00-\u9fa5]))/i.exec(rest)
+    if (bpSep) {
+      const count = bpSep[2] ? Number(bpSep[2]) : 1
+      if (!Number.isInteger(count) || count < 1 || count > 3) {
+        throw new DiceError('LIMIT', '奖励/惩罚骰数量必须在 1~3 之间')
+      }
+      bonusPenalty = { mode: bpSep[1]!.toLowerCase() as 'b' | 'p', count }
+      rest = rest.slice(bpSep[0].length).trim()
     }
   }
 

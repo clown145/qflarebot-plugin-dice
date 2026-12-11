@@ -126,7 +126,7 @@ export function rollBonusPenalty(
 
 /** 判断 dF / df 之后的字符是否合法（非字母，或合法留弃修饰符 kh/kl/dh/dl/k） */
 function isValidFudgeTail(src: string, idxAfterF: number): boolean {
-  return !isAsciiLetter(src[idxAfterF]) || /^(?:kh|kl|dh|dl|k)(?![a-zA-Z])/i.test(src.slice(idxAfterF))
+  return !isAsciiLetter(src[idxAfterF]) || /^(?:kh|kl|dh|dl|k)\d*(?![a-zA-Z0-9])/i.test(src.slice(idxAfterF))
 }
 
 /** 判断 d 之后的字符是否可构成合法骰子项（非字母，或合法命运骰 F） */
@@ -205,7 +205,7 @@ class ExpressionParser {
 
     const immediate = this.peek()
     if (immediate === '.') throw new DiceError('SYNTAX', '表达式不支持小数运算')
-    if (!allowTrailingAscii && isAsciiLetter(immediate)) {
+    if (isDigit(immediate) || (!allowTrailingAscii && isAsciiLetter(immediate))) {
       throw new DiceError('SYNTAX', `表达式存在无法识别的后缀「${this.src.slice(this.pos, this.pos + 8).split(/\s/)[0]}」`)
     }
 
@@ -344,7 +344,7 @@ class ExpressionParser {
   }
 
   private parseKeepDrop(diceCount: number): KeepDropModifier | undefined {
-    const m = /^(kh|kl|dh|dl|k)(\d*)(?![a-zA-Z])/i.exec(this.src.slice(this.pos))
+    const m = /^(kh|kl|dh|dl|k)(\d*)(?![a-zA-Z0-9])/i.exec(this.src.slice(this.pos))
     if (!m) return undefined
     this.pos += m[0].length
     const rawMode = m[1]!.toLowerCase()

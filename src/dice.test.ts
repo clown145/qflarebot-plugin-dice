@@ -23,7 +23,7 @@ import {
 } from './dice.js'
 import { normalizeRdArgText } from './handlers.js'
 import { MAX_INIT_ENTRIES, removeInitEntry, sortAndUpsertInit } from './init.js'
-import { evaluateStOperations } from './sheet.js'
+import { evaluateSheetMutations, parseStOperations, validateAttrKey } from './sheet.js'
 import { emptyInitState } from './store.js'
 
 const DEFAULT_LIMITS: DiceLimits = {
@@ -127,9 +127,12 @@ describe('安全骰子表达式引擎', () => {
     expect(normalizeRdArgText('100 伤害（暴击）')).toBe('1d100 伤害（暴击）')
   })
 
-  it('严格拦截越界、语法错误、除零、1d6dh1 提示、随机范围超限与深层嵌套炸弹', () => {
-    for (const bad of ['101d6', '60d6+50d6', '1d10001', '21#1d6', '0#1d6', '0d6', '1d0', 'b4', '4d6dl4']) {
-      expect(() => evaluateRollInput(bad, DEFAULT_LIMITS)).toThrow(DiceError)
+  it('严格拦截越界、语法错误、尾随非法字符/数字、除零、1d6dh1 提示、随机范围超限与深层嵌套炸弹', () => {
+    for (const bad of [
+      '101d6', '60d6+50d6', '1d10001', '21#1d6', '0#1d6', '0d6', '1d0', 'b4', '4d6dl4',
+      '4d6kh3foo', '4d6kh12foo', '4dFkh3foo', '1d%5', '4dF5', '(1d6+2)3',
+    ]) {
+      expect(() => evaluateRollInput(bad, DEFAULT_LIMITS), `期望报错：${bad}`).toThrow(DiceError)
     }
     expect(() => evaluateRollInput('1d6dh1', DEFAULT_LIMITS)).toThrow(/舍弃数量必须小于骰子个数/)
     expect(() => evaluateRollInput('1d6 / 0', DEFAULT_LIMITS, seqRng([4]))).toThrow(/除数不能为 0/)
@@ -173,8 +176,12 @@ describe('COC7 规则、理智、成长、角色卡与先攻纯逻辑', () => {
     expect(normalizeAttrName('spot hidden')).toBe('侦查')
 
     expect(parseCheckQuery('b60')).toEqual({ bonusPenalty: { mode: 'b', count: 1 }, modifier: 0, explicitTarget: 60 })
+    expect(parseCheckQuery('b60 + 10')).toEqual({ bonusPenalty: { mode: 'b', count: 1 }, modifier: 10, explicitTarget: 60 })
+    expect(parseCheckQuery('p50 - 10')).toEqual({ bonusPenalty: { mode: 'p', count: 1 }, modifier: -10, explicitTarget: 50 })
     expect(parseCheckQuery('p50')).toEqual({ bonusPenalty: { mode: 'p', count: 1 }, modifier: 0, explicitTarget: 50 })
     expect(parseCheckQuery('b2 60')).toEqual({ bonusPenalty: { mode: 'b', count: 2 }, modifier: 0, explicitTarget: 60 })
+    expect(() => parseCheckQuery('b20 60')).toThrow(/必须在 1~3 之间/)
+    expect(() => parseCheckQuery('b20 侦查')).toThrow(/必须在 1~3 之间/)
     expect(parseCheckQuery('p3 侦查')).toEqual({ bonusPenalty: { mode: 'p', count: 3 }, skillName: '侦查', modifier: 0 })
     expect(parseCheckQuery('b 侦查')).toEqual({ bonusPenalty: { mode: 'b', count: 1 }, skillName: '侦查', modifier: 0 })
     expect(parseCheckQuery('b 5')).toEqual({ bonusPenalty: { mode: 'b', count: 1 }, modifier: 0, explicitTarget: 5 })
@@ -269,20 +276,49 @@ describe('COC7 规则、理智、成长、角色卡与先攻纯逻辑', () => {
     expect(dnd).toEqual({ stats: [15, 11, 15, 6, 12, 18], total: 77 })
   })
 
-  it('.st 属性解析支持复合负号表达式、紧贴中文与全局骰子预算上限文案', () => {
-    expect(evaluateStOperations('力量60敏捷50体质55', DEFAULT_LIMITS)).toEqual([
+  it('.st 属性解析与共享求值支持复合负号、紧贴中文、保留字拦截、历史别名键与全局预算文案', () => {
+    expect(parseStOperations('力量60敏捷50体质55', DEFAULT_LIMITS)).toEqual([
       { kind: 'set', key: '力量', value: 60 },
       { kind: 'set', key: '敏捷', value: 50 },
       { kind: 'set', key: '体质', value: 55 },
     ])
 
-    const opsCompound = evaluateStOperations('hp-2-3 san-1d4-2 mp-3+1 幸运+1-5', DEFAULT_LIMITS, seqRng([1]))
-    expect(opsCompound[0]).toMatchObject({ kind: 'delta', key: '生命', delta: -5 })
-    expect(opsCompound[1]).toMatchObject({ kind: 'delta', key: '理智', delta: -3 })
-    expect(opsCompound[2]).toMatchObject({ kind: 'delta', key: '魔法', delta: -2 })
-    expect(opsCompound[3]).toMatchObject({ kind: 'delta', key: '幸运', delta: -4 })
+    // 紧贴中文的复合负号增量不受尾随数字限制误伤
+    const compactDelta = evaluateSheetMutations(
+      { 生命: 12 },
+      parseStOperations('hp-1d4-2敏捷50', DEFAULT_LIMITS),
+      DEFAULT_LIMITS,
+      seqRng([1]),
+    )
+    expect(compactDelta.attributes).toEqual({ 生命: 9, 敏捷: 50 })
 
-    expect(() => evaluateStOperations('a+60d6 b+50d6', DEFAULT_LIMITS, () => 1)).toThrow(/最多 100 枚/)
+    const compound = evaluateSheetMutations(
+      {},
+      parseStOperations('hp-2-3 san-1d4-2 mp-3+1 幸运+1-5', DEFAULT_LIMITS),
+      DEFAULT_LIMITS,
+      seqRng([1]),
+    )
+    expect(compound.applied[0]).toMatchObject({ kind: 'delta', key: '生命', delta: -5 })
+    expect(compound.applied[1]).toMatchObject({ kind: 'delta', key: '理智', delta: -3 })
+    expect(compound.applied[2]).toMatchObject({ kind: 'delta', key: '魔法', delta: -2 })
+    expect(compound.applied[3]).toMatchObject({ kind: 'delta', key: '幸运', delta: -4 })
+
+    // 历史英文键名在原地更新，不产生双键
+    const legacy = evaluateSheetMutations(
+      { san: 60 },
+      parseStOperations('san-5', DEFAULT_LIMITS),
+      DEFAULT_LIMITS,
+    )
+    expect(legacy.attributes).toEqual({ san: 55 })
+
+    // 拒绝原型链保留字
+    for (const badKey of ['__proto__', 'constructor', 'prototype']) {
+      expect(() => validateAttrKey(badKey)).toThrow(/保留字/)
+    }
+
+    expect(() =>
+      evaluateSheetMutations({}, parseStOperations('a+60d6 b+50d6', DEFAULT_LIMITS), DEFAULT_LIMITS, () => 1),
+    ).toThrow(/最多 100 枚/)
   })
 
   it('先攻移除当前最后一位时自动进入下一轮，并限制最多 50 个单位', () => {

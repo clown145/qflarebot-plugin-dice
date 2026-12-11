@@ -2,6 +2,7 @@ import type { PluginDB } from '@qqbot/sdk'
 import {
   DEFAULT_CARD_NAME,
   DiceError,
+  isReservedObjectKey,
   normalizeCocRule,
   type CocHouseRule,
   type GroupSettings,
@@ -75,7 +76,7 @@ function parseSheetAttrs(raw: string | null | undefined): SheetAttrs {
   const obj = parseJsonObject<Record<string, unknown>>(raw, {})
   const out: SheetAttrs = {}
   for (const [k, v] of Object.entries(obj)) {
-    if (typeof v === 'number' && Number.isFinite(v)) out[k] = Math.trunc(v)
+    if (!isReservedObjectKey(k) && typeof v === 'number' && Number.isFinite(v)) out[k] = Math.trunc(v)
   }
   return out
 }

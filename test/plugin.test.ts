@@ -186,6 +186,44 @@ describe('角色卡、多卡切换与昵称（真实 SQLite D1）', () => {
     expect((await runCommand(plugin, 'st', '力量60', { ctx: h.ctx, session: qOpt })).replies[0]).toContain(`最多创建 ${MAX_CARDS_PER_USER} 张角色卡`)
     expect((await runCommand(plugin, 'st', 'clr', { ctx: h.ctx, session: qOpt })).replies[0]).toContain('本就为空')
 
+    // 历史英文键名（如 { san: 60 }）在 .st san-5 与 dice.sheet(adjust) 下原地更新，不产生双键且 200 属性满卡不误报超限
+    const legacy200: Record<string, number> = { san: 60 }
+    for (let i = 1; i < MAX_ATTRS_PER_CARD; i++) legacy200[`旧属性${i}`] = i
+    await upsertSheet(h.ctx.db, 'group:g-legacy', 'u-legacy', '默认', legacy200)
+    const legacySession: MockSessionOptions = { scene: 'group', targetId: 'g-legacy', userId: 'u-legacy', userName: '老卡' }
+    const stLegacy = await runCommand(plugin, 'st', 'san-5', { ctx: h.ctx, session: legacySession })
+    expect(stLegacy.replies[0]).toContain('san：60-5→55')
+    const afterStLegacy = await getSheet(h.ctx.db, 'group:g-legacy', 'u-legacy', '默认')
+    expect(afterStLegacy?.['san']).toBe(55)
+    expect(Object.hasOwn(afterStLegacy ?? {}, '理智')).toBe(false)
+
+    const toolLegacy = await invokeDeclaredTool(
+      h.ctx,
+      'sheet',
+      { action: 'adjust', attributes: { san: -5 } },
+      { userId: 'u-legacy', scene: 'group', targetId: 'g-legacy', memberRole: 'member', isBotAdmin: false },
+    )
+    expect(toolLegacy.status).toBe('success')
+    const afterToolLegacy = await getSheet(h.ctx.db, 'group:g-legacy', 'u-legacy', '默认')
+    expect(afterToolLegacy?.['san']).toBe(50)
+    expect(Object.hasOwn(afterToolLegacy ?? {}, '理智')).toBe(false)
+
+    // 原型链保留字在 .st 与 D1 反序列化层面均被阻断
+    expect((await runCommand(plugin, 'st', '__proto__ 1', { ctx: h.ctx, session: legacySession })).replies[0]).toContain('保留字')
+    expect((await runCommand(plugin, 'st', 'constructor 1', { ctx: h.ctx, session: legacySession })).replies[0]).toContain('保留字')
+    await h.ctx.db.run(
+      'INSERT INTO {sheets} (scope_id, user_id, card_name, attrs_json, updated_at) VALUES (?, ?, ?, ?, ?)',
+      'group:g-proto',
+      'u-proto',
+      '默认',
+      '{"__proto__":99,"constructor":88,"prototype":77,"力量":60}',
+      Date.now(),
+    )
+    const sanitized = await getSheet(h.ctx.db, 'group:g-proto', 'u-proto', '默认')
+    expect(sanitized).toEqual({ 力量: 60 })
+    expect(Object.hasOwn(sanitized ?? {}, '__proto__')).toBe(false)
+    expect(Object.hasOwn(sanitized ?? {}, 'constructor')).toBe(false)
+
     // 预检 200 属性上限：超限时在掷骰前直接拒绝，不触发 RNG
     const fullAttrs: Record<string, number> = {}
     for (let i = 0; i < MAX_ATTRS_PER_CARD; i++) fullAttrs[`属性${i}`] = i
@@ -416,6 +454,8 @@ describe('精准分指令点号正则与下游事件不误拦截', () => {
       ['.rd 100', /1d100/],
       ['.rd3#1d6', /3 轮掷骰（1d6）/],
       ['.rd3＃1d6', /3 轮掷骰（1d6）/],
+      ['.rd3 # 1d6', /3 轮掷骰（1d6）/],
+      ['.rd3 ＃ 1d6', /3 轮掷骰（1d6）/],
       ['.rd%', /1d100/],
       ['.rd％', /1d100/],
       ['.rdF', /1dF/],
@@ -439,7 +479,7 @@ describe('精准分指令点号正则与下游事件不误拦截', () => {
     const nonMatchingChat = [
       '.nn-1', '.ti-84', '.li-ion', '.rc1', '.en-US', '.pc-1', '.coc-nvim', '.init-db',
       '.r1', '.rar', '.red', '...', '。然后', '.st-dev', '.sc-1', '.ri-test',
-      '.rd-test', '.rdf-file', '.env', '.str', '.real', '.readme', '.list', '.time',
+      '.rd-test', '.rdf-file', '.rdf-doc', '.rdf-data', '.rdf(foo)', '.env', '.str', '.real', '.readme', '.list', '.time',
     ]
     for (const ignored of nonMatchingChat) {
       const { session, reachedDownstream } = await dispatchRegexWithDownstream(h.ctx, ignored, sessionOpt)
@@ -491,6 +531,8 @@ describe('Services 与 core.tools (Agent 集成与配额/错误处理)', () => {
     expect((await invokeDeclaredTool(h.ctx, 'sheet', { action: 'set', attributes: { 幸运: '99999999999999999999999999' } })).status).toBe('failed')
     expect((await invokeDeclaredTool(h.ctx, 'sheet', { action: 'set', cardName: '卡\n名', attributes: { 力量: 50 } })).status).toBe('failed')
     expect((await invokeDeclaredTool(h.ctx, 'sheet', { action: 'set', attributes: { '力量\n注入': 50 } })).status).toBe('failed')
+    expect((await invokeDeclaredTool(h.ctx, 'sheet', { action: 'set', attributes: { constructor: 50 } })).status).toBe('failed')
+    expect((await invokeDeclaredTool(h.ctx, 'sheet', { action: 'adjust', attributes: { prototype: -1 } })).status).toBe('failed')
 
     for (let i = 1; i < MAX_CARDS_PER_USER; i++) {
       expect((await invokeDeclaredTool(h.ctx, 'sheet', { action: 'set', cardName: `卡${i}`, attributes: { 力量: 50 } })).status).toBe('success')

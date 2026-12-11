@@ -27,6 +27,7 @@ import {
 import {
   DEFAULT_CARD_NAME,
   DiceError,
+  isReservedObjectKey,
   normalizeCocRule,
   normalizeOps,
   validateDisplayLabel,
@@ -57,7 +58,9 @@ export function validateAttrKey(rawKey: string): string {
   const err = validateDisplayLabel(rawKey, '属性名', MAX_ATTR_NAME_LENGTH)
   if (err) throw new DiceError('SYNTAX', err)
   const key = normalizeAttrName(rawKey)
-  if (!key) throw new DiceError('SYNTAX', `属性名无效：「${rawKey}」`)
+  if (!key || isReservedObjectKey(key) || isReservedObjectKey(rawKey.trim().toLowerCase())) {
+    throw new DiceError('SYNTAX', `属性名无效或使用了保留字：「${rawKey}」`)
+  }
   return key
 }
 
@@ -130,76 +133,34 @@ export function parseStOperations(rawText: string, limits: DiceLimits): SheetMut
   return ops
 }
 
-/** 供 .st 单元测试与共享流程使用的解析+求值纯函数 */
-export function evaluateStOperations(
-  rawText: string,
-  limits: DiceLimits,
-  rng: RandomIntFn = cryptoRandomInt,
-): Array<{ kind: 'set'; key: string; value: number } | { kind: 'delta'; key: string; expr: string; delta: number; detail: string }> {
-  const parsed = parseStOperations(rawText, limits)
-  let remainingDiceBudget = limits.maxDiceCount
-  return parsed.map((op) => {
-    if (op.kind === 'set') return op
-    const res = evaluateStrictExpression(op.expr, { ...limits, remainingDiceBudget }, rng)
-    remainingDiceBudget -= res.diceRolled
-    return { kind: 'delta', key: op.key, expr: op.expr || res.normalizedExpr, delta: res.total, detail: res.detail }
-  })
+/** 将批量变更中的键映射回角色卡已有同义键（避免历史 `san` 与 `理智` 产生双键或误报超限） */
+function resolveMutationKeys(existing: SheetAttrs, mutations: SheetMutation[]): SheetMutation[] {
+  return mutations.map((m) => ({
+    ...m,
+    key: lookupSheetAttr(existing, m.key)?.key ?? m.key,
+  }))
 }
 
-/**
- * 角色卡写入共享用例（.st 与 dice.sheet 共用）：
- * 1. 先检查单卡属性上限（200）与新建卡配额（20），通过后才掷骰；
- * 2. 所有 delta 表达式共享单次总骰子预算并校验安全整数；
- * 3. 非预期 D1 写入异常直接上抛（确保工具框架归类为 status: 'unknown'）。
- */
-export async function applySheetMutations(params: {
-  db: PluginDB
-  config: Config
-  scopeId: string
-  userId: string
-  cardName: string
-  mutations: SheetMutation[]
-  rng?: RandomIntFn
-}): Promise<SheetMutationResult> {
-  const { db, config, scopeId, userId, cardName, mutations } = params
-  if (mutations.length > MAX_ATTRS_PER_CARD) {
-    throw new DiceError('LIMIT', `单次最多操作 ${MAX_ATTRS_PER_CARD} 项属性`)
-  }
-
-  const existingRow = await getSheet(db, scopeId, userId, cardName)
-  const existing: SheetAttrs = existingRow ?? {}
-
-  const projectedKeys = new Set(Object.keys(existing))
-  for (const m of mutations) projectedKeys.add(m.key)
-  if (projectedKeys.size > MAX_ATTRS_PER_CARD) {
-    throw new DiceError('LIMIT', `单张角色卡最多保存 ${MAX_ATTRS_PER_CARD} 项属性`)
-  }
-
-  if (existingRow === null) {
-    const cards = await listSheetCards(db, scopeId, userId)
-    if (cards.length >= MAX_CARDS_PER_USER) {
-      throw new DiceError('LIMIT', `每个会话最多创建 ${MAX_CARDS_PER_USER} 张角色卡，请先删除不需要的卡。`)
-    }
-  }
-
-  const hasExprDelta = mutations.some((m) => m.kind === 'delta' && m.numericDelta === undefined)
-  const limits = hasExprDelta
-    ? buildDiceLimits(config, (await getGroupSettings(db, scopeId)).defaultDice)
-    : buildDiceLimits(config)
-
+/** 共享纯求值器：在配额校验之后按序求值 set/delta，共享单次总骰数预算并校验安全整数 */
+export function evaluateSheetMutations(
+  existing: SheetAttrs,
+  mutations: SheetMutation[],
+  limits: DiceLimits,
+  rng: RandomIntFn = cryptoRandomInt,
+): { attributes: SheetAttrs; applied: AppliedSheetMutation[] } {
+  const resolved = resolveMutationKeys(existing, mutations)
   let remainingDiceBudget = limits.maxDiceCount
-  const rng = params.rng ?? cryptoRandomInt
   const next: SheetAttrs = { ...existing }
   const applied: AppliedSheetMutation[] = []
 
-  for (const m of mutations) {
+  for (const m of resolved) {
     if (m.kind === 'set') {
       next[m.key] = m.value
       applied.push({ kind: 'set', key: m.key, value: m.value })
       continue
     }
 
-    const before = next[m.key] ?? 0
+    const before = Object.hasOwn(next, m.key) ? next[m.key]! : 0
     let delta: number
     let detail: string
     if (m.numericDelta !== undefined) {
@@ -220,8 +181,54 @@ export async function applySheetMutations(params: {
     applied.push({ kind: 'delta', key: m.key, before, delta, after, expr: m.expr, detail })
   }
 
-  await upsertSheet(db, scopeId, userId, cardName, next)
-  return { cardName, attributes: next, applied }
+  return { attributes: next, applied }
+}
+
+/**
+ * 角色卡写入共享用例（.st 与 dice.sheet 共用）：
+ * 1. 先解析历史别名键并检查单卡属性上限（200）与新建卡配额（20），通过后才掷骰；
+ * 2. 所有 delta 表达式通过 evaluateSheetMutations 共享单次总骰子预算并校验安全整数；
+ * 3. 非预期 D1 写入异常直接上抛（确保工具框架归类为 status: 'unknown'）。
+ */
+export async function applySheetMutations(params: {
+  db: PluginDB
+  config: Config
+  scopeId: string
+  userId: string
+  cardName: string
+  mutations: SheetMutation[]
+  rng?: RandomIntFn
+}): Promise<SheetMutationResult> {
+  const { db, config, scopeId, userId, cardName, mutations } = params
+  if (mutations.length > MAX_ATTRS_PER_CARD) {
+    throw new DiceError('LIMIT', `单次最多操作 ${MAX_ATTRS_PER_CARD} 项属性`)
+  }
+
+  const existingRow = await getSheet(db, scopeId, userId, cardName)
+  const existing: SheetAttrs = existingRow ?? {}
+  const resolved = resolveMutationKeys(existing, mutations)
+
+  const projectedKeys = new Set(Object.keys(existing))
+  for (const m of resolved) projectedKeys.add(m.key)
+  if (projectedKeys.size > MAX_ATTRS_PER_CARD) {
+    throw new DiceError('LIMIT', `单张角色卡最多保存 ${MAX_ATTRS_PER_CARD} 项属性`)
+  }
+
+  if (existingRow === null) {
+    const cards = await listSheetCards(db, scopeId, userId)
+    if (cards.length >= MAX_CARDS_PER_USER) {
+      throw new DiceError('LIMIT', `每个会话最多创建 ${MAX_CARDS_PER_USER} 张角色卡，请先删除不需要的卡。`)
+    }
+  }
+
+  const hasExprDelta = resolved.some((m) => m.kind === 'delta' && m.numericDelta === undefined)
+  const limits = hasExprDelta
+    ? buildDiceLimits(config, (await getGroupSettings(db, scopeId)).defaultDice)
+    : buildDiceLimits(config)
+
+  const { attributes, applied } = evaluateSheetMutations(existing, resolved, limits, params.rng ?? cryptoRandomInt)
+  await upsertSheet(db, scopeId, userId, cardName, attributes)
+  return { cardName, attributes, applied }
 }
 
 /** 列出用户在当前会话的角色卡，确保当前激活卡（即使尚未落库）始终可见 */
