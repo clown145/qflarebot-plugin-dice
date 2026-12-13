@@ -91,7 +91,7 @@ interface HandlerEnv {
 type DiceHandler = (env: HandlerEnv, argText: string, command: string) => Promise<OutgoingMessage> | OutgoingMessage
 
 /** 统一卡片投递：关闭按钮或频道场景自动降级纯文本，带按钮发送失败时自动回退纯文本并记告警 */
-export async function replyWithCardFallback(
+async function replyWithCardFallback(
   session: Session,
   ctx: PluginContext<Config>,
   msg: OutgoingMessage,
@@ -733,7 +733,7 @@ const handlePcSwitchButton: ButtonHandler<Config> = withButtonGuard(
     const ownerId = buttonData.slice(0, sep)
     const cardName = buttonData.slice(sep + 1)
     if (!cardName) return 1
-    if (ownerId && session.userId !== ownerId) return 4
+    if (session.userId !== ownerId) return 4
     if (validateCardName(cardName)) return 1
 
     const { scopeId, displayName, nickname } = await resolveActorContext({ session, ctx })

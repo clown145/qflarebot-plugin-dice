@@ -20,7 +20,7 @@ import {
   type MockContext,
   type MockSessionOptions,
 } from '@qqbot/sdk/testing'
-import { clipButtonLabel, PC_SWITCH_BUTTON_IDS } from '../src/cards.js'
+import { buildInitPanelCard, clipButtonLabel, PC_SWITCH_BUTTON_IDS } from '../src/cards.js'
 import { dispatchCommand } from '../src/handlers.js'
 import plugin, { type Config, type DiceService } from '../src/index.js'
 import { applySheetMutations, parseStOperations } from '../src/sheet.js'
@@ -1006,5 +1006,64 @@ describe('交互按钮卡片、回调与优雅降级', () => {
     for (const r of highFreqReplies) {
       expect(typeof r).toBe('string')
     }
+  })
+
+  it('回归测试：先攻面板统一无序列表防 CommonMark 吞行重排，且用户昵称与卡名中的换行/# 在 Markdown 中安全转义', async () => {
+    // 1. buildInitPanelCard 在 3 条目且 turnIndex = 1 时输出统一无序列表（无 1./3. 混排）
+    const initCard = buildInitPanelCard(
+      {
+        round: 2,
+        turnIndex: 1,
+        entries: [
+          { name: '勇者', value: 18 },
+          { name: '守卫', value: 15 },
+          { name: '哥布林', value: 12 },
+        ],
+      },
+      { allowMemberClear: true, botAdmins: [] },
+    )
+    assertValidQQCard(initCard)
+    const initMd = (initCard as Exclude<OutgoingMessage, string>).markdown!.content!
+    const initMdLines = initMd.split('\n')
+    expect(initMdLines).toContain('- #1 勇者：`18`')
+    expect(initMdLines).toContain('- ▶ **#2 守卫**：`15`')
+    expect(initMdLines).toContain('- #3 哥布林：`12`')
+    expect(initMd).not.toMatch(/^\d+\.\s/m)
+
+    // 2. .pc new # 伪造标题 与含 \n# 公告 的 session.userName 在 Markdown 卡片中安全转义与折叠，纯文本回退无多余反斜杠
+    const h = await setupHarness()
+    cleanups.push(h.close)
+    const injectOpt: MockSessionOptions = {
+      scene: 'group',
+      targetId: 'g-md-esc',
+      userId: 'u-esc',
+      userName: '玩家\n# 公告',
+    }
+
+    await runCommand(plugin, 'st', '侦查60', { ctx: h.ctx, session: injectOpt })
+    await runCommand(plugin, 'pc', 'new # 伪造标题', { ctx: h.ctx, session: injectOpt })
+    const pcCard = (await runCommand(plugin, 'pc', 'list', { ctx: h.ctx, session: injectOpt })).replies[0]
+    assertValidQQCard(pcCard)
+    const pcCardObj = pcCard as Exclude<OutgoingMessage, string>
+    const pcMd = pcCardObj.markdown!.content!
+    const pcMdLines = pcMd.split('\n')
+    // 标题行中的换行已被折叠为空格且 # 被转义，不产生独立行级 # 公告
+    expect(pcMdLines[0]).toBe('### 🗂️ 玩家 \\# 公告 的角色卡列表')
+    expect(pcMdLines.filter((l) => /^#(?!## )/.test(l))).toHaveLength(0)
+    // 所有角色卡行均以 `- ` 前缀开头且 # 已转义
+    expect(pcMdLines).toContain('- ▶ **\\# 伪造标题**（0 项属性）')
+    expect(pcMdLines).toContain('- 默认（1 项属性）')
+    // 纯文本回退保持干净原文，不含转义反斜杠
+    expect(pcCardObj.text).toContain('# 伪造标题')
+    expect(pcCardObj.text).not.toContain('\\#')
+
+    // 3. .coc 卡片同样折叠并转义 userName 中的换行与 #
+    const cocCard = (await runCommand(plugin, 'coc', '', { ctx: h.ctx, session: injectOpt })).replies[0]
+    assertValidQQCard(cocCard)
+    const cocCardObj = cocCard as Exclude<OutgoingMessage, string>
+    const cocMd = cocCardObj.markdown!.content!
+    expect(cocMd.split('\n')[0]).toBe('### 🕵️ 玩家 \\# 公告 的 COC7 调查员')
+    expect(cocMd.split('\n').filter((l) => /^#(?!## )/.test(l))).toHaveLength(0)
+    expect(cocCardObj.text).not.toContain('\\#')
   })
 })

@@ -13,7 +13,7 @@ export const PC_SWITCH_BUTTON_IDS = [
   'dice_pc_5',
 ] as const
 
-export interface CocCoreStats {
+interface CocCoreStats {
   str: number
   con: number
   siz: number
@@ -41,7 +41,9 @@ export function clipButtonLabel(text: string, maxUnits = 10): string {
 }
 
 function escapeMarkdown(text: string): string {
-  return text.replace(/([\\`*_~[\]()<>|])/g, '\\$1')
+  return text
+    .replace(/[\r\n\u2028\u2029]+/g, ' ')
+    .replace(/([\\`*_~[\]()#<>|])/g, '\\$1')
 }
 
 function pairRows(buttons: Button[]): Button[][] {
@@ -51,7 +53,7 @@ function pairRows(buttons: Button[]): Button[][] {
 }
 
 /** 将 COC7 九项核心属性编码为紧凑的 buttonData（约 26 字节，无状态且永不过期） */
-export function encodeCocStats(c: CocCoreStats): string {
+function encodeCocStats(c: CocCoreStats): string {
   return [c.str, c.con, c.siz, c.dex, c.app, c.int, c.pow, c.edu, c.luk].join(',')
 }
 
@@ -205,8 +207,8 @@ export function buildInitPanelCard(
     const detailPart = entry.detail && entry.detail !== String(entry.value) ? `（${escapeMarkdown(entry.detail)}）` : ''
     mdLines.push(
       isTurn
-        ? `▶ **${idx + 1}. ${escapeMarkdown(entry.name)}**：\`${entry.value}\`${detailPart}`
-        : `${idx + 1}. ${escapeMarkdown(entry.name)}：\`${entry.value}\`${detailPart}`,
+        ? `- ▶ **#${idx + 1} ${escapeMarkdown(entry.name)}**：\`${entry.value}\`${detailPart}`
+        : `- #${idx + 1} ${escapeMarkdown(entry.name)}：\`${entry.value}\`${detailPart}`,
     )
   })
 
@@ -291,8 +293,8 @@ export function buildPcListCard(
     const isActive = c.cardName === activeCard
     mdLines.push(
       isActive
-        ? `▶ **${escapeMarkdown(c.cardName)}**（${c.attrCount} 项属性）`
-        : `${escapeMarkdown(c.cardName)}（${c.attrCount} 项属性）`,
+        ? `- ▶ **${escapeMarkdown(c.cardName)}**（${c.attrCount} 项属性）`
+        : `- ${escapeMarkdown(c.cardName)}（${c.attrCount} 项属性）`,
     )
     plainLines.push(`${isActive ? '▶' : '  '} ${c.cardName}（${c.attrCount} 项属性）`)
   }
