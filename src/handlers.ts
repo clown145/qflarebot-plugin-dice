@@ -1,4 +1,22 @@
-import { meetsPermission, type PluginContext, type Session } from '@qqbot/sdk'
+import {
+  meetsPermission,
+  type ButtonHandler,
+  type ButtonInput,
+  type InteractionCode,
+  type OutgoingMessage,
+  type PluginContext,
+  type Session,
+} from '@qqbot/sdk'
+import {
+  buildCocCharGenCard,
+  buildDndCharGenCard,
+  buildHelpCard,
+  buildInitPanelCard,
+  buildPcListCard,
+  buildSanMadnessCard,
+  decodeCocStats,
+  PC_SWITCH_BUTTON_IDS,
+} from './cards.js'
 import {
   COC_RULES,
   executeSanCheck,
@@ -32,6 +50,7 @@ import {
   listUserCards,
   parseStOperations,
   runScopedCocCheck,
+  type SheetMutation,
 } from './sheet.js'
 import {
   consumeBindCode,
@@ -69,7 +88,54 @@ interface HandlerEnv {
   rng?: RandomIntFn
 }
 
-type DiceHandler = (env: HandlerEnv, argText: string, command: string) => Promise<string> | string
+type DiceHandler = (env: HandlerEnv, argText: string, command: string) => Promise<OutgoingMessage> | OutgoingMessage
+
+/** 统一卡片投递：关闭按钮或频道场景自动降级纯文本，带按钮发送失败时自动回退纯文本并记告警 */
+export async function replyWithCardFallback(
+  session: Session,
+  ctx: PluginContext<Config>,
+  msg: OutgoingMessage,
+): Promise<void> {
+  const plainOnly =
+    ctx.config.enable_buttons === false ||
+    session.scene === 'guild' ||
+    session.scene === 'guild_dm'
+
+  const payload: OutgoingMessage = plainOnly
+    ? typeof msg === 'string'
+      ? msg
+      : (msg.text ?? msg.markdown?.content ?? '')
+    : msg
+
+  const res = await session.reply(payload)
+  if (res.ok) return
+
+  if (typeof payload !== 'string' && payload.keyboard && payload.text) {
+    ctx.logger.warn('带按钮消息发送失败，自动回退纯文本', {
+      scene: session.scene,
+      status: res.status,
+      code: res.code,
+      error: res.error,
+    })
+    const fallback = await session.reply(payload.text)
+    if (!fallback.ok) {
+      ctx.logger.warn('纯文本回退消息发送失败', {
+        scene: session.scene,
+        status: fallback.status,
+        code: fallback.code,
+        error: fallback.error,
+      })
+    }
+    return
+  }
+
+  ctx.logger.warn('回复消息发送失败', {
+    scene: session.scene,
+    status: res.status,
+    code: res.code,
+    error: res.error,
+  })
+}
 
 async function resolveActorContext(env: HandlerEnv) {
   const scopeId = getScopeId(env.session)
@@ -170,7 +236,7 @@ async function handleCocCheck(env: HandlerEnv, argText: string): Promise<string>
   return formatCocCheckReply(actorName, execution)
 }
 
-async function handleSanCheck(env: HandlerEnv, argText: string): Promise<string> {
+async function handleSanCheck(env: HandlerEnv, argText: string): Promise<OutgoingMessage> {
   const parsed = parseSanCheckArgs(argText)
   const [{ scopeId, displayName, activeCard }, group] = await Promise.all([
     resolveActorContext(env),
@@ -207,7 +273,9 @@ async function handleSanCheck(env: HandlerEnv, argText: string): Promise<string>
   if (fromCard) {
     await upsertSheet(env.ctx.db, scopeId, env.session.userId, activeCard, { ...(sheet ?? {}), [sanKey]: res.newSan })
   }
-  return formatSanCheckReply(displayName, res, fromCard)
+  return res.temporaryMadness
+    ? buildSanMadnessCard(displayName, res, fromCard)
+    : formatSanCheckReply(displayName, res, fromCard)
 }
 
 async function handleSkillGrowth(env: HandlerEnv, argText: string): Promise<string> {
@@ -259,7 +327,7 @@ async function handleInsanity(env: HandlerEnv, mode: 'ti' | 'li'): Promise<strin
   return `🌀 ${displayName} 的总结疯狂（不定性症状 1d10=${index}）：\n${symptom}\n持续时间：1d10=${hours} 小时`
 }
 
-async function handleCharGen(env: HandlerEnv, argText: string, mode: 'coc' | 'dnd'): Promise<string> {
+async function handleCharGen(env: HandlerEnv, argText: string, mode: 'coc' | 'dnd'): Promise<OutgoingMessage> {
   const trimmed = argText.trim()
   let count = 1
   if (trimmed) {
@@ -271,15 +339,20 @@ async function handleCharGen(env: HandlerEnv, argText: string, mode: 'coc' | 'dn
   }
   const { displayName } = await resolveActorContext(env)
   const rng = env.rng ?? cryptoRandomInt
+  if (count === 1) {
+    return mode === 'coc'
+      ? buildCocCharGenCard(displayName, generateCocInvestigator(rng))
+      : buildDndCharGenCard(displayName, generateDndStats(rng))
+  }
   const lines = [
     mode === 'coc' ? `🕵️ ${displayName} 的 COC7 调查员生成：` : `⚔️ ${displayName} 的 DND 属性生成（6×4d6kh3）：`,
   ]
   for (let i = 0; i < count; i++) {
     if (mode === 'coc') {
-      lines.push(formatCocInvestigator(generateCocInvestigator(rng), count > 1 ? i + 1 : undefined))
+      lines.push(formatCocInvestigator(generateCocInvestigator(rng), i + 1))
     } else {
       const set = generateDndStats(rng)
-      lines.push(`${count > 1 ? `#${i + 1} ` : ''}[${set.stats.join(', ')}] 共计：${set.total}`)
+      lines.push(`#${i + 1} [${set.stats.join(', ')}] 共计：${set.total}`)
     }
   }
   return lines.join('\n')
@@ -347,12 +420,15 @@ async function handleSheet(env: HandlerEnv, argText: string): Promise<string> {
   return `✅ ${displayName} 已更新角色卡「${activeCard}」：${changes.join('，')}`
 }
 
-async function handlePc(env: HandlerEnv, argText: string): Promise<string> {
+async function handlePc(env: HandlerEnv, argText: string): Promise<OutgoingMessage> {
   const trimmed = argText.trim()
   const { scopeId, displayName, activeCard, nickname } = await resolveActorContext(env)
 
   if (!trimmed || /^list$/i.test(trimmed)) {
     const cards = await listUserCards(env.ctx.db, scopeId, env.session.userId, activeCard)
+    if (cards.length >= 2) {
+      return buildPcListCard(displayName, env.session.userId, activeCard, cards)
+    }
     const lines = [`🗂️ ${displayName} 的角色卡列表（当前激活：${activeCard}）`]
     for (const c of cards) lines.push(`${c.cardName === activeCard ? '▶' : '  '} ${c.cardName}（${c.attrCount} 项属性）`)
     return lines.join('\n')
@@ -447,19 +523,26 @@ async function handleRollInit(env: HandlerEnv, argText: string): Promise<string>
   return `⚔️ ${entryName} 投掷先攻：${rollDisplay}（已加入先攻列表）`
 }
 
-async function handleInit(env: HandlerEnv, argText: string): Promise<string> {
+async function handleInit(env: HandlerEnv, argText: string): Promise<OutgoingMessage> {
   const trimmed = argText.trim()
   const scopeId = getScopeId(env.session)
   const group = await getGroupSettings(env.ctx.db, scopeId)
+  const panelOpts = {
+    allowMemberClear: env.ctx.config.allow_member_clear_init,
+    botAdmins: env.ctx.botAdmins,
+  }
 
-  if (!trimmed || /^list$/i.test(trimmed)) return formatInitList(group.init)
+  if (!trimmed || /^list$/i.test(trimmed)) return buildInitPanelCard(group.init, panelOpts)
 
   if (/^(?:next|n)$/i.test(trimmed)) {
-    if (group.init.entries.length === 0) return '⚔️ 当前先攻列表为空，使用 .ri 加入先攻。'
+    if (group.init.entries.length === 0) return buildInitPanelCard(group.init, panelOpts)
     const nextInit = advanceInitTurn(group.init)
     await patchGroupSettings(env.ctx.db, scopeId, { init: nextInit })
     const active = nextInit.entries[nextInit.turnIndex]!
-    return `🔔 第 ${nextInit.round} 轮 · 轮到「${active.name}」（先攻 ${active.value}）行动！\n${formatInitList(nextInit)}`
+    return buildInitPanelCard(nextInit, {
+      ...panelOpts,
+      announcement: `第 ${nextInit.round} 轮 · 轮到「${active.name}」（先攻 ${active.value}）行动！`,
+    })
   }
 
   const delMatch = /^(?:del|rm)\s+(.+)$/i.exec(trimmed)
@@ -553,24 +636,9 @@ async function handleDiceDefaultSides(env: HandlerEnv, argText: string): Promise
   return `✅ 已将当前会话默认骰面设置为：d${sides}`
 }
 
-function buildHelpText(): string {
-  return [
-    '🎲 TRPG 跑团骰娘 指令速查',
-    '支持 / 与 . / 。 前缀（如 .r1d100、.ra侦查、.st力量60）',
-    '• 掷骰：.r [表达式] [原因]（支持 kh/kl/dh/dl、b/p、dF、N# 多轮）',
-    '• 暗骰：.rh [表达式] [原因]（先私聊 /dice bind 获取绑定码，再到群内 /dice bind <码>）',
-    '• COC7 检定：.ra [b|p] <技能|数值> [目标值] / .ra 力量+10 / .ra b60',
-    '• 理智/成长/疯狂：.sc <成功>/<失败> [SAN] | .en <技能> | .ti | .li',
-    '• 人物生成：.coc [1-5] | .dnd [1-5]',
-    '• 角色卡与昵称：.st 力量60 侦查70 / .st hp-3 / .st show | .pc new/tag/list/del | .nn <昵称>',
-    '• 先攻追踪：.ri [表达式] [名称] | .init [next|del|clr]',
-    '• 会话规则：.setcoc [0-5] | /dice default [面数] | /dice bind / /dice unbind',
-  ].join('\n')
-}
-
-async function handleDiceRoot(env: HandlerEnv, argText: string): Promise<string> {
+async function handleDiceRoot(env: HandlerEnv, argText: string): Promise<OutgoingMessage> {
   const trimmed = argText.trim()
-  if (!trimmed || /^help$/i.test(trimmed)) return buildHelpText()
+  if (!trimmed || /^help$/i.test(trimmed)) return buildHelpCard()
   const [sub = '', ...rest] = trimmed.split(/\s+/)
   const restText = rest.join(' ')
   switch (sub.toLowerCase()) {
@@ -582,7 +650,7 @@ async function handleDiceRoot(env: HandlerEnv, argText: string): Promise<string>
     case 'set':
       return handleDiceDefaultSides(env, restText)
     default:
-      return buildHelpText()
+      return buildHelpCard()
   }
 }
 
@@ -627,7 +695,126 @@ export async function dispatchCommand(
   env: HandlerEnv,
   command: string,
   argText: string,
-): Promise<string | undefined> {
+): Promise<void> {
   const fn = COMMAND_HANDLERS[command.toLowerCase()]
-  return fn ? fn(env, argText, command) : undefined
+  if (!fn) return
+  const reply = await fn(env, argText, command)
+  await replyWithCardFallback(env.session, env.ctx, reply)
+}
+
+type DiceButtonCore = (input: ButtonInput<Config>) => Promise<OutgoingMessage | InteractionCode>
+
+function withButtonGuard(action: string, fn: DiceButtonCore): ButtonHandler<Config> {
+  return async (input) => {
+    try {
+      const result = await fn(input)
+      if (typeof result === 'number') return result
+      await replyWithCardFallback(input.session, input.ctx, result)
+      return undefined
+    } catch (err) {
+      if (err instanceof DiceError) {
+        await replyWithCardFallback(input.session, input.ctx, `❌ ${err.message}`)
+        return undefined
+      }
+      input.ctx.logger.error(`${action}按钮执行异常`, {
+        buttonId: input.buttonId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+      throw err
+    }
+  }
+}
+
+const handlePcSwitchButton: ButtonHandler<Config> = withButtonGuard(
+  '切换角色卡',
+  async ({ session, ctx, buttonData }) => {
+    const sep = buttonData.indexOf(':')
+    if (sep <= 0) return 1
+    const ownerId = buttonData.slice(0, sep)
+    const cardName = buttonData.slice(sep + 1)
+    if (!cardName) return 1
+    if (ownerId && session.userId !== ownerId) return 4
+    if (validateCardName(cardName)) return 1
+
+    const { scopeId, displayName, nickname } = await resolveActorContext({ session, ctx })
+    const existing = await getSheet(ctx.db, scopeId, session.userId, cardName)
+    if (!existing && cardName !== DEFAULT_CARD_NAME) {
+      return `❌ 角色卡「${cardName}」已不存在（可能已被删除），请发送 .pc list 查看最新列表。`
+    }
+    await upsertProfile(ctx.db, scopeId, session.userId, nickname, cardName)
+    return `✅ ${displayName} 已切换当前角色卡为「${cardName}」。`
+  },
+)
+
+const PC_SWITCH_HANDLERS: Record<string, ButtonHandler<Config>> = Object.fromEntries(
+  PC_SWITCH_BUTTON_IDS.map((id) => [id, handlePcSwitchButton]),
+)
+
+export const BUTTON_HANDLERS: Record<string, ButtonHandler<Config>> = {
+  dice_roll_d100: withButtonGuard('快捷掷骰', ({ session, ctx }) => handleRoll({ session, ctx }, '1d100', 'r')),
+
+  dice_coc_apply: withButtonGuard('导入COC角色卡', async ({ session, ctx, buttonData }) => {
+    const stats = decodeCocStats(buttonData)
+    if (!stats) return 1
+    const hp = Math.floor((stats.con + stats.siz) / 10)
+    const mp = Math.floor(stats.pow / 5)
+    const san = stats.pow
+    const { scopeId, displayName, activeCard } = await resolveActorContext({ session, ctx })
+    const mutations: SheetMutation[] = [
+      { kind: 'set', key: '力量', value: stats.str },
+      { kind: 'set', key: '体质', value: stats.con },
+      { kind: 'set', key: '体型', value: stats.siz },
+      { kind: 'set', key: '敏捷', value: stats.dex },
+      { kind: 'set', key: '外貌', value: stats.app },
+      { kind: 'set', key: '智力', value: stats.int },
+      { kind: 'set', key: '意志', value: stats.pow },
+      { kind: 'set', key: '教育', value: stats.edu },
+      { kind: 'set', key: '幸运', value: stats.luk },
+      { kind: 'set', key: '生命', value: hp },
+      { kind: 'set', key: '魔法', value: mp },
+      { kind: 'set', key: '理智', value: san },
+    ]
+    await applySheetMutations({
+      db: ctx.db,
+      config: ctx.config,
+      scopeId,
+      userId: session.userId,
+      cardName: activeCard,
+      mutations,
+    })
+    return [
+      `✅ ${displayName} 已将 COC7 属性导入角色卡「${activeCard}」：`,
+      `力量:${stats.str} 体质:${stats.con} 体型:${stats.siz} 敏捷:${stats.dex} 外貌:${stats.app} 智力:${stats.int} 意志:${stats.pow} 教育:${stats.edu} 幸运:${stats.luk}`,
+      `生命:${hp} 魔法:${mp} 理智:${san}`,
+    ].join('\n')
+  }),
+
+  dice_coc_again: withButtonGuard('COC重新车卡', ({ session, ctx }) => handleCharGen({ session, ctx }, '1', 'coc')),
+  dice_dnd_again: withButtonGuard('DND重新车卡', ({ session, ctx }) => handleCharGen({ session, ctx }, '1', 'dnd')),
+  dice_init_next: withButtonGuard('先攻下一行动', ({ session, ctx }) => handleInit({ session, ctx }, 'next')),
+  dice_init_show: withButtonGuard('先攻刷新列表', ({ session, ctx }) => handleInit({ session, ctx }, 'list')),
+
+  dice_init_clr: withButtonGuard('清空先攻', async ({ session, ctx }) => {
+    if (!ctx.config.allow_member_clear_init && !meetsPermission(session, 'group_admin')) {
+      return 4
+    }
+    await patchGroupSettings(ctx.db, getScopeId(session), { init: emptyInitState() })
+    return '🧹 已清空当前会话的先攻列表。'
+  }),
+
+  dice_ra_int: withButtonGuard('灵感检定', async ({ session, ctx }) => {
+    const { actorName, execution } = await runScopedCocCheck({
+      db: ctx.db,
+      config: ctx.config,
+      scopeId: getScopeId(session),
+      userId: session.userId,
+      fallbackName: fallbackDisplayName(session),
+      skillName: '智力',
+    })
+    return formatCocCheckReply(actorName, execution)
+  }),
+
+  dice_ti: withButtonGuard('抽取临时疯狂', ({ session, ctx }) => handleInsanity({ session, ctx }, 'ti')),
+
+  ...PC_SWITCH_HANDLERS,
 }

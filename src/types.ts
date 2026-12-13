@@ -9,6 +9,7 @@ export interface Config {
   max_dice_sides: number
   max_rounds: number
   allow_member_clear_init: boolean
+  enable_buttons: boolean
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -18,6 +19,7 @@ export const DEFAULT_CONFIG: Config = {
   max_dice_sides: 10000,
   max_rounds: 20,
   allow_member_clear_init: true,
+  enable_buttons: true,
 }
 
 export const CONFIG_SCHEMA: JsonSchema = {
@@ -73,6 +75,12 @@ export const CONFIG_SCHEMA: JsonSchema = {
       type: 'boolean',
       title: '允许群成员清空先攻',
       description: '关闭后仅群主、群管理员或 Bot 管理员可执行 .init clr。',
+      default: true,
+    },
+    enable_buttons: {
+      type: 'boolean',
+      title: '启用交互按钮',
+      description: '在帮助卡、先攻面板、车卡结果、多卡列表与临时疯狂触发时附带快捷操作按钮；关闭后全部回复纯文本。',
       default: true,
     },
   },

@@ -6,6 +6,8 @@ import {
   normalizePlugin,
   validateManifest,
   validateToolValue,
+  type Button,
+  type OutgoingMessage,
   type PluginTool,
   type PluginToolResult,
   type ToolActor,
@@ -13,13 +15,16 @@ import {
 import {
   createMockContext,
   createMockSession,
+  runButton,
   runCommand,
   type MockContext,
   type MockSessionOptions,
 } from '@qqbot/sdk/testing'
+import { clipButtonLabel, PC_SWITCH_BUTTON_IDS } from '../src/cards.js'
+import { dispatchCommand } from '../src/handlers.js'
 import plugin, { type Config, type DiceService } from '../src/index.js'
 import { applySheetMutations, parseStOperations } from '../src/sheet.js'
-import { createBindCode, getGroupSettings, getSheet, MAX_ATTRS_PER_CARD, MAX_CARDS_PER_USER, upsertSheet } from '../src/store.js'
+import { createBindCode, getGroupSettings, getProfile, getSheet, MAX_ATTRS_PER_CARD, MAX_CARDS_PER_USER, upsertSheet } from '../src/store.js'
 import { DEFAULT_CONFIG } from '../src/types.js'
 import { createSqliteDB } from './sqlite-db.js'
 
@@ -30,15 +35,61 @@ interface Harness {
   close: () => void
 }
 
-async function setupHarness(configOverride?: Partial<Config>): Promise<Harness> {
+async function setupHarness(
+  configOverride?: Partial<Config>,
+  ctxOverride?: { botAdmins?: string[]; logger?: MockContext<Config>['logger'] },
+): Promise<Harness> {
   const { db, raw } = createSqliteDB()
   const ctx = createMockContext(plugin, {
     db,
     rewriteSql: true,
     config: { ...DEFAULT_CONFIG, ...configOverride },
+    ...(ctxOverride?.botAdmins ? { botAdmins: ctxOverride.botAdmins } : {}),
+    ...(ctxOverride?.logger ? { logger: ctxOverride.logger } : {}),
   })
   await plugin.hooks?.onInstall?.(ctx)
   return { ctx, close: () => raw.close() }
+}
+
+function replyText(msg: OutgoingMessage | undefined): string {
+  if (typeof msg === 'string') return msg
+  return msg?.text ?? msg?.markdown?.content ?? ''
+}
+
+function getKeyboardRows(msg: OutgoingMessage | undefined): Button[][] {
+  expect(typeof msg).toBe('object')
+  const card = msg as Exclude<OutgoingMessage, string>
+  expect(card.keyboard).toBeDefined()
+  expect(card.keyboard && 'content' in card.keyboard).toBe(true)
+  return (card.keyboard as { content: { rows: Array<{ buttons: Button[] }> } }).content.rows.map((r) => r.buttons)
+}
+
+function assertValidQQCard(msg: OutgoingMessage | undefined): Button[][] {
+  expect(typeof msg).toBe('object')
+  const card = msg as Exclude<OutgoingMessage, string>
+  expect(card.markdown?.content).toBeTruthy()
+  expect(card.markdown?.content).not.toMatch(/^>/m)
+  expect(card.text).toBeTruthy()
+  const rows = getKeyboardRows(msg)
+  expect(rows.length).toBeGreaterThanOrEqual(1)
+  expect(rows.length).toBeLessThanOrEqual(5)
+  const seenIds = new Set<string>()
+  for (const row of rows) {
+    expect(row.length).toBeGreaterThanOrEqual(1)
+    expect(row.length).toBeLessThanOrEqual(5)
+    for (const btn of row) {
+      expect(btn.action.type).not.toBe(0) // 禁止 button.link
+      expect(btn.render_data.label.length).toBeGreaterThan(0)
+      expect(btn.render_data.label.length).toBeLessThanOrEqual(10)
+      expect(btn.render_data.label.isWellFormed()).toBe(true)
+      if (btn.action.type === 1) {
+        expect(btn.id).toBeTruthy()
+        expect(seenIds.has(btn.id!)).toBe(false)
+        seenIds.add(btn.id!)
+      }
+    }
+  }
+  return rows
 }
 
 function createBrokenDbCtx(errorMessage: string, options: { failReads?: boolean } = {}): MockContext<Config> {
@@ -125,6 +176,19 @@ describe('清单与契约校验', () => {
     expect(manifest.hasMiddleware).toBe(false)
     expect(manifest.services).toEqual(['dice'])
     expect(manifest.tools?.map((t) => t.name)).toEqual(['roll', 'check', 'sheet'])
+    expect(manifest.buttons.map((b) => b.id)).toEqual([
+      'dice_roll_d100',
+      'dice_coc_apply',
+      'dice_coc_again',
+      'dice_dnd_again',
+      'dice_init_next',
+      'dice_init_show',
+      'dice_init_clr',
+      'dice_ra_int',
+      'dice_ti',
+      ...PC_SWITCH_BUTTON_IDS,
+    ])
+    expect((manifest.defaultConfig as Config).enable_buttons).toBe(true)
   })
 })
 
@@ -170,8 +234,8 @@ describe('角色卡、多卡切换与昵称（真实 SQLite D1）', () => {
     await runCommand(plugin, 'st', '侦查85', { ctx: h.ctx, session: sessionOpt })
 
     const pcList = await runCommand(plugin, 'pc', 'list', { ctx: h.ctx, session: sessionOpt })
-    expect(pcList.replies[0]).toContain('▶ 备用侦探')
-    expect(pcList.replies[0]).toContain('默认')
+    expect(replyText(pcList.replies[0])).toContain('▶ 备用侦探')
+    expect(replyText(pcList.replies[0])).toContain('默认')
 
     const pcDel = await runCommand(plugin, 'pc', 'del 备用侦探', { ctx: h.ctx, session: sessionOpt })
     expect(pcDel.replies[0]).toContain('自动切回「默认」')
@@ -284,8 +348,8 @@ describe('COC7 检定、理智、成长、生成器与会话局部更新', () =>
     expect((await runCommand(plugin, 'sc', '1/invalid', { ctx: h.ctx, session: sessionOpt })).replies[0]).toContain('❌')
 
     const sc1 = await runCommand(plugin, 'sc', '5/5', { ctx: h.ctx, session: sessionOpt })
-    expect(sc1.replies[0]).toContain('60 → 55')
-    expect(sc1.replies[0]).toContain('临时疯狂')
+    expect(replyText(sc1.replies[0])).toContain('60 → 55')
+    expect(replyText(sc1.replies[0])).toContain('临时疯狂')
     const afterSheet = await getSheet(h.ctx.db, 'group:g-sc', 'u-sc', '默认')
     expect(afterSheet).toEqual({ san: 55 })
 
@@ -319,7 +383,7 @@ describe('COC7 检定、理智、成长、生成器与会话局部更新', () =>
     expect((await runCommand(plugin, 'rd', 'F', { ctx: h.ctx, session: grp })).replies[0]).toContain('1dF =')
     expect((await runCommand(plugin, 'rd', '3 # 1d6', { ctx: h.ctx, session: grp })).replies[0]).toContain('3 轮掷骰（1d6）')
     expect((await runCommand(plugin, 'en', 'a' + ' '.repeat(5000) + '!', { ctx: h.ctx, session: grp })).replies[0]).toContain('过长')
-    expect((await runCommand(plugin, 'dice', '', { ctx: h.ctx, session: grp })).replies[0]).toContain('TRPG 跑团骰娘')
+    expect(replyText((await runCommand(plugin, 'dice', '', { ctx: h.ctx, session: grp })).replies[0])).toContain('TRPG 跑团骰娘')
 
     // 分别写入 coc_rule、default_dice、init_json，确认局部列更新互不覆盖
     await runCommand(plugin, 'setcoc', '3', { ctx: h.ctx, session: grp })
@@ -355,11 +419,11 @@ describe('先攻追踪与权限控制', () => {
     await runCommand(plugin, 'ri', '12 哥布林', { ctx: h.ctx, session: memberOpt })
 
     const list1 = await runCommand(plugin, 'init', '', { ctx: h.ctx, session: memberOpt })
-    expect(list1.replies[0]).toContain('▶ 1. 勇者：18')
-    expect(list1.replies[0]).not.toContain('(18 = 18)')
+    expect(replyText(list1.replies[0])).toContain('▶ 1. 勇者：18')
+    expect(replyText(list1.replies[0])).not.toContain('(18 = 18)')
 
     await runCommand(plugin, 'init', 'next', { ctx: h.ctx, session: memberOpt })
-    expect((await runCommand(plugin, 'init', 'next', { ctx: h.ctx, session: memberOpt })).replies[0]).toContain('轮到「哥布林」')
+    expect(replyText((await runCommand(plugin, 'init', 'next', { ctx: h.ctx, session: memberOpt })).replies[0])).toContain('轮到「哥布林」')
 
     const delLastActive = await runCommand(plugin, 'init', 'del 哥布林', { ctx: h.ctx, session: memberOpt })
     expect(delLastActive.replies[0]).toContain('第 2 轮')
@@ -473,7 +537,7 @@ describe('精准分指令点号正则与下游事件不误拦截', () => {
     for (const [msg, expected] of validCases) {
       const { session, reachedDownstream } = await dispatchRegexWithDownstream(h.ctx, msg, sessionOpt)
       expect(reachedDownstream, `期望命中并拦截：${msg}`).toBe(false)
-      expect(String(session.replies[0]), `回复校验：${msg}`).toMatch(expected)
+      expect(replyText(session.replies[0]), `回复校验：${msg}`).toMatch(expected)
     }
 
     const nonMatchingChat = [
@@ -552,5 +616,395 @@ describe('Services 与 core.tools (Agent 集成与配额/错误处理)', () => {
         { action: 'set', attributes: { 力量: 50 } },
       ),
     ).rejects.toThrow(/D1_ERROR/)
+  })
+})
+
+describe('交互按钮卡片、回调与优雅降级', () => {
+  it('/dice 帮助卡按钮样式、文案长度、enter 与 dice_roll_d100 回调', async () => {
+    const h = await setupHarness()
+    cleanups.push(h.close)
+    const sessionOpt: MockSessionOptions = { scene: 'group', targetId: 'g-btn-help', userId: 'u-help', userName: '新手' }
+
+    const res = await runCommand(plugin, 'dice', '', { ctx: h.ctx, session: sessionOpt })
+    const rows = assertValidQQCard(res.replies[0])
+    expect(rows).toHaveLength(2)
+
+    // 第一行：同级回调按钮统一 style: 1
+    expect(rows[0]!.map((b) => b.render_data.label)).toEqual(['掷 1d100', 'COC车卡', '先攻列表'])
+    expect(rows[0]!.map((b) => b.id)).toEqual(['dice_roll_d100', 'dice_coc_again', 'dice_init_show'])
+    expect(rows[0]!.every((b) => b.action.type === 1 && b.render_data.style === 1)).toBe(true)
+
+    // 第二行：预填指令按钮统一 style: 0，零参指令 .st show 带 enter: true
+    expect(rows[1]!.map((b) => b.render_data.label)).toEqual(['技能检定', '录角色卡', '查看角色卡'])
+    expect(rows[1]!.map((b) => b.action.data)).toEqual(['.ra ', '.st ', '.st show'])
+    expect(rows[1]!.every((b) => b.action.type === 2 && b.render_data.style === 0)).toBe(true)
+    expect(rows[1]![0]!.action.enter).toBeUndefined()
+    expect(rows[1]![1]!.action.enter).toBeUndefined()
+    expect(rows[1]![2]!.action.enter).toBe(true)
+
+    const rollBtn = await runButton(plugin, 'dice_roll_d100', '1d100', { ctx: h.ctx, session: sessionOpt })
+    expect(rollBtn.code).toBeUndefined()
+    expect(typeof rollBtn.session.replies[0]).toBe('string')
+    expect(rollBtn.session.replies[0]).toMatch(/1d100 = \d+/)
+  })
+
+  it('.coc/.dnd 单卡按钮、dice_coc_apply 导入 12 项属性（含旧别名保留与非法载荷拒收）与多组纯文本', async () => {
+    const h = await setupHarness()
+    cleanups.push(h.close)
+    const sessionOpt: MockSessionOptions = { scene: 'group', targetId: 'g-btn-coc', userId: 'u-coc', userName: '车卡人' }
+
+    const cocSingle = await runCommand(plugin, 'coc', '', { ctx: h.ctx, session: sessionOpt })
+    const cocRows = assertValidQQCard(cocSingle.replies[0])
+    expect(cocRows).toHaveLength(1)
+    expect(cocRows[0]!.map((b) => b.id)).toEqual(['dice_coc_apply', 'dice_coc_again'])
+    expect(cocRows[0]!.every((b) => b.action.type === 1 && b.render_data.style === 1)).toBe(true)
+
+    const encodedStats = cocRows[0]![0]!.action.data!
+    expect(encodedStats).toMatch(/^\d+(?:,\d+){8}$/)
+
+    // 导入 12 项核心与衍生属性到点击者当前激活卡
+    const applyRes = await runButton(plugin, 'dice_coc_apply', '65,55,70,60,50,75,65,70,55', {
+      ctx: h.ctx,
+      session: sessionOpt,
+    })
+    expect(applyRes.code).toBeUndefined()
+    expect(typeof applyRes.session.replies[0]).toBe('string')
+    expect(applyRes.session.replies[0]).toContain('默认')
+    expect(applyRes.session.replies[0]).toContain('生命:12 魔法:13 理智:65')
+    const imported = await getSheet(h.ctx.db, 'group:g-btn-coc', 'u-coc', '默认')
+    expect(imported).toEqual({
+      力量: 65,
+      体质: 55,
+      体型: 70,
+      敏捷: 60,
+      外貌: 50,
+      智力: 75,
+      意志: 65,
+      教育: 70,
+      幸运: 55,
+      生命: 12,
+      魔法: 13,
+      理智: 65,
+    })
+
+    // 历史别名键保留：若卡中原本存有 san / hp，导入时原地更新而不生成双键
+    const legacyOpt: MockSessionOptions = { scene: 'group', targetId: 'g-btn-coc', userId: 'u-coc-legacy', userName: '老卡' }
+    await upsertSheet(h.ctx.db, 'group:g-btn-coc', 'u-coc-legacy', '默认', { san: 40, hp: 9 })
+    await runButton(plugin, 'dice_coc_apply', '60,50,60,55,50,70,60,65,50', { ctx: h.ctx, session: legacyOpt })
+    const legacyAfter = await getSheet(h.ctx.db, 'group:g-btn-coc', 'u-coc-legacy', '默认')
+    expect(legacyAfter?.['san']).toBe(60)
+    expect(legacyAfter?.['hp']).toBe(11)
+    expect(Object.hasOwn(legacyAfter ?? {}, '理智')).toBe(false)
+    expect(Object.hasOwn(legacyAfter ?? {}, '生命')).toBe(false)
+
+    // 20 卡配额保护：满 20 张命名卡且切回未落库「默认」卡时，点击导入返回清晰上限提示而不崩溃
+    const quotaOpt: MockSessionOptions = { scene: 'group', targetId: 'g-btn-coc', userId: 'u-coc-quota', userName: '满卡' }
+    for (let i = 1; i <= MAX_CARDS_PER_USER; i++) {
+      await runCommand(plugin, 'pc', `new 满卡${i}`, { ctx: h.ctx, session: quotaOpt })
+    }
+    await runCommand(plugin, 'pc', 'tag 默认', { ctx: h.ctx, session: quotaOpt })
+    const quotaApply = await runButton(plugin, 'dice_coc_apply', '60,50,60,55,50,70,60,65,50', {
+      ctx: h.ctx,
+      session: quotaOpt,
+    })
+    expect(quotaApply.code).toBeUndefined()
+    expect(quotaApply.session.replies[0]).toContain(`最多创建 ${MAX_CARDS_PER_USER} 张角色卡`)
+
+    // 非法 buttonData 严格返回 code 1，不回复也不写库
+    const invalidPayloads = [
+      '',
+      '65,55,70',
+      '65,55,70,60,50,75,65,70,55,50',
+      '0,55,70,60,50,75,65,70,55',
+      '101,55,70,60,50,75,65,70,55',
+      '65,55,70,60,50,75,65,70,abc',
+      '65, 55,70,60,50,75,65,70,55',
+    ]
+    const cleanOpt: MockSessionOptions = { scene: 'group', targetId: 'g-btn-coc', userId: 'u-coc-bad', userName: '异常' }
+    for (const bad of invalidPayloads) {
+      const badRes = await runButton(plugin, 'dice_coc_apply', bad, { ctx: h.ctx, session: cleanOpt })
+      expect(badRes.code, `期望拒收：${bad}`).toBe(1)
+      expect(badRes.session.replies).toHaveLength(0)
+    }
+    expect(await getSheet(h.ctx.db, 'group:g-btn-coc', 'u-coc-bad', '默认')).toBeNull()
+
+    // dice_coc_again 返回新的 COC 卡片
+    const cocAgain = await runButton(plugin, 'dice_coc_again', '1', { ctx: h.ctx, session: sessionOpt })
+    expect(cocAgain.code).toBeUndefined()
+    assertValidQQCard(cocAgain.session.replies[0])
+
+    // .coc 2 与 .dnd 2 保持纯文本，无按钮
+    const cocMulti = await runCommand(plugin, 'coc', '2', { ctx: h.ctx, session: sessionOpt })
+    expect(typeof cocMulti.replies[0]).toBe('string')
+    const dndMulti = await runCommand(plugin, 'dnd', '2', { ctx: h.ctx, session: sessionOpt })
+    expect(typeof dndMulti.replies[0]).toBe('string')
+
+    // .dnd 单组卡片与 dice_dnd_again 回调
+    const dndSingle = await runCommand(plugin, 'dnd', '', { ctx: h.ctx, session: sessionOpt })
+    const dndRows = assertValidQQCard(dndSingle.replies[0])
+    expect(dndRows).toHaveLength(1)
+    expect(dndRows[0]!.map((b) => b.id)).toEqual(['dice_dnd_again'])
+    expect(dndRows[0]![0]!.render_data.style).toBe(1)
+
+    const dndAgain = await runButton(plugin, 'dice_dnd_again', '1', { ctx: h.ctx, session: sessionOpt })
+    expect(dndAgain.code).toBeUndefined()
+    assertValidQQCard(dndAgain.session.replies[0])
+  })
+
+  it('.init/.init next 先攻面板按钮、二次确认弹窗与清空权限校验（allow_member_clear_init 开关与 Bot 管理员）', async () => {
+    const hOpen = await setupHarness({ allow_member_clear_init: true })
+    cleanups.push(hOpen.close)
+    const memberOpt: MockSessionOptions = { scene: 'group', targetId: 'g-btn-init', userId: 'u-m1', userName: '战士' }
+
+    // 空列表卡片仅附带「加入先攻」指令按钮（style: 0）
+    const emptyPanel = await runCommand(plugin, 'init', '', { ctx: hOpen.ctx, session: memberOpt })
+    const emptyRows = assertValidQQCard(emptyPanel.replies[0])
+    expect(emptyRows).toHaveLength(1)
+    expect(emptyRows[0]).toHaveLength(1)
+    expect(emptyRows[0]![0]!.render_data.label).toBe('加入先攻')
+    expect(emptyRows[0]![0]!.action.type).toBe(2)
+    expect(emptyRows[0]![0]!.render_data.style).toBe(0)
+
+    await runCommand(plugin, 'ri', '18 战士', { ctx: hOpen.ctx, session: memberOpt })
+    await runCommand(plugin, 'ri', '12 法师', { ctx: hOpen.ctx, session: memberOpt })
+
+    const openPanel = await runCommand(plugin, 'init', '', { ctx: hOpen.ctx, session: memberOpt })
+    const openRows = assertValidQQCard(openPanel.replies[0])
+    expect(openRows).toHaveLength(2)
+    expect(openRows[0]!.map((b) => b.id)).toEqual(['dice_init_next', 'dice_init_show'])
+    expect(openRows[0]!.every((b) => b.action.type === 1 && b.render_data.style === 1)).toBe(true)
+    expect(openRows[1]![0]!.action).toMatchObject({ type: 2, data: '.ri ' })
+    expect(openRows[1]![0]!.render_data.style).toBe(0)
+    expect(openRows[1]![1]!.id).toBe('dice_init_clr')
+    expect(openRows[1]![1]!.render_data.style).toBe(3)
+    expect(openRows[1]![1]!.action.modal).toEqual({
+      content: '确定清空当前会话的先攻列表吗？',
+      confirm_text: '清空',
+      cancel_text: '取消',
+    })
+
+    // 回调轮转与刷新
+    const nextBtn = await runButton(plugin, 'dice_init_next', 'next', { ctx: hOpen.ctx, session: memberOpt })
+    expect(nextBtn.code).toBeUndefined()
+    assertValidQQCard(nextBtn.session.replies[0])
+    expect(replyText(nextBtn.session.replies[0])).toContain('轮到「法师」')
+
+    const showBtn = await runButton(plugin, 'dice_init_show', 'show', { ctx: hOpen.ctx, session: memberOpt })
+    expect(showBtn.code).toBeUndefined()
+    assertValidQQCard(showBtn.session.replies[0])
+    expect(replyText(showBtn.session.replies[0])).toContain('▶ 2. 法师：12')
+
+    const clrOpen = await runButton(plugin, 'dice_init_clr', 'clr', { ctx: hOpen.ctx, session: memberOpt })
+    expect(clrOpen.code).toBeUndefined()
+    expect(clrOpen.session.replies[0]).toContain('已清空')
+    expect((await getGroupSettings(hOpen.ctx.db, 'group:g-btn-init')).init.entries).toHaveLength(0)
+
+    // 关闭 allow_member_clear_init 且无 botAdmins：隐藏清空按钮，成员强行回调返回 code 4
+    const hNoAdmins = await setupHarness({ allow_member_clear_init: false }, { botAdmins: [] })
+    cleanups.push(hNoAdmins.close)
+    await runCommand(plugin, 'ri', '16 盗贼', { ctx: hNoAdmins.ctx, session: memberOpt })
+    const noAdminPanel = await runCommand(plugin, 'init', '', { ctx: hNoAdmins.ctx, session: memberOpt })
+    const noAdminRows = assertValidQQCard(noAdminPanel.replies[0])
+    expect(noAdminRows[1]!.map((b) => b.render_data.label)).toEqual(['加入先攻'])
+
+    const deniedNoAdmin = await runButton(plugin, 'dice_init_clr', 'clr', {
+      ctx: hNoAdmins.ctx,
+      session: { ...memberOpt, isBotAdmin: false },
+    })
+    expect(deniedNoAdmin.code).toBe(4)
+    expect((await getGroupSettings(hNoAdmins.ctx.db, 'group:g-btn-init')).init.entries).toHaveLength(1)
+
+    // 关闭 allow_member_clear_init 但有 botAdmins：清空按钮限定 specify_user_ids，普通成员返回 4，Bot 管理员成功清空
+    const hRestricted = await setupHarness({ allow_member_clear_init: false }, { botAdmins: ['u-bot-admin'] })
+    cleanups.push(hRestricted.close)
+    await runCommand(plugin, 'ri', '16 盗贼', { ctx: hRestricted.ctx, session: memberOpt })
+    const restrictedPanel = await runCommand(plugin, 'init', '', { ctx: hRestricted.ctx, session: memberOpt })
+    const restrictedRows = assertValidQQCard(restrictedPanel.replies[0])
+    expect(restrictedRows[1]![1]!.id).toBe('dice_init_clr')
+    expect(restrictedRows[1]![1]!.action.permission).toEqual({ type: 0, specify_user_ids: ['u-bot-admin'] })
+
+    const deniedMember = await runButton(plugin, 'dice_init_clr', 'clr', {
+      ctx: hRestricted.ctx,
+      session: { ...memberOpt, isBotAdmin: false },
+    })
+    expect(deniedMember.code).toBe(4)
+
+    const allowedAdmin = await runButton(plugin, 'dice_init_clr', 'clr', {
+      ctx: hRestricted.ctx,
+      session: { ...memberOpt, userId: 'u-bot-admin', isBotAdmin: true },
+    })
+    expect(allowedAdmin.code).toBeUndefined()
+    expect(allowedAdmin.session.replies[0]).toContain('已清空')
+    expect((await getGroupSettings(hRestricted.ctx.db, 'group:g-btn-init')).init.entries).toHaveLength(0)
+  })
+
+  it('.sc 损失 < 5 保持纯文本，损失 ≥ 5 附带过灵感与抽临时疯狂按钮且回调可用', async () => {
+    const h = await setupHarness()
+    cleanups.push(h.close)
+    const sessionOpt: MockSessionOptions = { scene: 'group', targetId: 'g-btn-sc', userId: 'u-sc-btn', userName: '学者' }
+
+    const mild = await runCommand(plugin, 'sc', '1/3 60', { ctx: h.ctx, session: sessionOpt })
+    expect(typeof mild.replies[0]).toBe('string')
+
+    const zeroSan = await runCommand(plugin, 'sc', '5/5 3', { ctx: h.ctx, session: sessionOpt })
+    expect(typeof zeroSan.replies[0]).toBe('string')
+
+    const mad = await runCommand(plugin, 'sc', '5/5 60', { ctx: h.ctx, session: sessionOpt })
+    const rows = assertValidQQCard(mad.replies[0])
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.map((b) => b.id)).toEqual(['dice_ra_int', 'dice_ti'])
+    expect(rows[0]!.map((b) => b.render_data.label)).toEqual(['过灵感检定', '抽临时疯狂'])
+    expect(rows[0]!.every((b) => b.action.type === 1 && b.render_data.style === 1)).toBe(true)
+
+    // 未录入智力时，点击过灵感检定给出清晰提示
+    const noInt = await runButton(plugin, 'dice_ra_int', 'int', { ctx: h.ctx, session: sessionOpt })
+    expect(noInt.code).toBeUndefined()
+    expect(noInt.session.replies[0]).toContain('未找到属性「智力」')
+
+    // 录入智力后点击过灵感检定正常判定
+    await runCommand(plugin, 'st', '智力75', { ctx: h.ctx, session: sessionOpt })
+    const intCheck = await runButton(plugin, 'dice_ra_int', 'int', { ctx: h.ctx, session: sessionOpt })
+    expect(intCheck.code).toBeUndefined()
+    expect(typeof intCheck.session.replies[0]).toBe('string')
+    expect(intCheck.session.replies[0]).toMatch(/进行「智力」检定：1d100=\d+ \/ 75 → 【/)
+
+    // 点击抽临时疯狂正常出症状
+    const tiBtn = await runButton(plugin, 'dice_ti', 'ti', { ctx: h.ctx, session: sessionOpt })
+    expect(tiBtn.code).toBeUndefined()
+    expect(typeof tiBtn.session.replies[0]).toBe('string')
+    expect(tiBtn.session.replies[0]).toContain('临时疯狂')
+    expect(tiBtn.session.replies[0]).toContain('轮')
+  })
+
+  it('.pc list 单卡纯文本、多卡切卡面板（含长名/emoji 截断）、本人切换与非本人拒收 code 4', async () => {
+    const h = await setupHarness()
+    cleanups.push(h.close)
+    const ownerOpt: MockSessionOptions = { scene: 'group', targetId: 'g-btn-pc', userId: 'u-owner', userName: '卡主' }
+    const otherOpt: MockSessionOptions = { scene: 'group', targetId: 'g-btn-pc', userId: 'u-other', userName: '路人' }
+
+    // 仅 1 张卡时保持纯文本
+    const oneCard = await runCommand(plugin, 'pc', 'list', { ctx: h.ctx, session: ownerOpt })
+    expect(typeof oneCard.replies[0]).toBe('string')
+
+    // 创建多张卡（含超长卡名、带冒号卡名与 emoji 代理对），超过 6 张只渲染前 6 个按钮
+    await runCommand(plugin, 'st', '侦查60', { ctx: h.ctx, session: ownerOpt })
+    await runCommand(plugin, 'pc', 'new 侦探:A', { ctx: h.ctx, session: ownerOpt })
+    await runCommand(plugin, 'pc', 'new 非常长的调查员角色名称测试', { ctx: h.ctx, session: ownerOpt })
+    await runCommand(plugin, 'pc', 'new 🎭🎭🎭🎭🎭🎭', { ctx: h.ctx, session: ownerOpt })
+    await runCommand(plugin, 'pc', 'new 卡五', { ctx: h.ctx, session: ownerOpt })
+    await runCommand(plugin, 'pc', 'new 卡六', { ctx: h.ctx, session: ownerOpt })
+    await runCommand(plugin, 'pc', 'new 卡七', { ctx: h.ctx, session: ownerOpt })
+
+    const multiList = await runCommand(plugin, 'pc', 'list', { ctx: h.ctx, session: ownerOpt })
+    const rows = assertValidQQCard(multiList.replies[0])
+    const flat = rows.flat()
+    expect(rows.length).toBe(3) // 6 按钮按每行 2 个排成 3 行
+    expect(flat).toHaveLength(6)
+    expect(flat.map((b) => b.id)).toEqual([...PC_SWITCH_BUTTON_IDS])
+    expect(flat.every((b) => b.action.type === 1 && b.render_data.style === 1)).toBe(true)
+    expect(flat.some((b) => b.render_data.label.startsWith('▶'))).toBe(true)
+
+    // 代理对截断辅助函数单独验证不拆半个 emoji
+    const clippedEmoji = clipButtonLabel('🎭🎭🎭🎭🎭🎭', 10)
+    expect(clippedEmoji.length).toBeLessThanOrEqual(10)
+    expect(clippedEmoji.isWellFormed()).toBe(true)
+
+    // 群友点击他人切卡按钮返回 4，且不修改双方激活卡
+    const otherClick = await runButton(plugin, 'dice_pc_1', 'u-owner:侦探:A', { ctx: h.ctx, session: otherOpt })
+    expect(otherClick.code).toBe(4)
+    expect((await getProfile(h.ctx.db, 'group:g-btn-pc', 'u-owner'))?.activeCard).toBe('卡七')
+
+    // 本人点击含冒号卡名正常切换
+    const ownerClick = await runButton(plugin, 'dice_pc_1', 'u-owner:侦探:A', { ctx: h.ctx, session: ownerOpt })
+    expect(ownerClick.code).toBeUndefined()
+    expect(ownerClick.session.replies[0]).toContain('侦探:A')
+    expect((await getProfile(h.ctx.db, 'group:g-btn-pc', 'u-owner'))?.activeCard).toBe('侦探:A')
+
+    // 点击已删除角色卡返回友好提示
+    await runCommand(plugin, 'pc', 'del 卡六', { ctx: h.ctx, session: ownerOpt })
+    const deletedClick = await runButton(plugin, 'dice_pc_2', 'u-owner:卡六', { ctx: h.ctx, session: ownerOpt })
+    expect(deletedClick.code).toBeUndefined()
+    expect(deletedClick.session.replies[0]).toContain('已不存在')
+
+    // 非法 buttonData 返回 code 1
+    expect((await runButton(plugin, 'dice_pc_0', 'no-colon', { ctx: h.ctx, session: ownerOpt })).code).toBe(1)
+    expect((await runButton(plugin, 'dice_pc_0', 'u-owner:', { ctx: h.ctx, session: ownerOpt })).code).toBe(1)
+  })
+
+  it('enable_buttons: false、guild/guild_dm 场景与按钮发送失败时自动降级纯文本，高频指令保持纯文本', async () => {
+    // 1. enable_buttons: false 全部降级纯文本
+    const hOff = await setupHarness({ enable_buttons: false })
+    cleanups.push(hOff.close)
+    const grp: MockSessionOptions = { scene: 'group', targetId: 'g-off', userId: 'u-off', userName: '纯文本玩家' }
+
+    await runCommand(plugin, 'st', '力量60', { ctx: hOff.ctx, session: grp })
+    await runCommand(plugin, 'pc', 'new 卡二', { ctx: hOff.ctx, session: grp })
+    await runCommand(plugin, 'ri', '15 战士', { ctx: hOff.ctx, session: grp })
+
+    expect(typeof (await runCommand(plugin, 'dice', '', { ctx: hOff.ctx, session: grp })).replies[0]).toBe('string')
+    expect(typeof (await runCommand(plugin, 'coc', '', { ctx: hOff.ctx, session: grp })).replies[0]).toBe('string')
+    expect(typeof (await runCommand(plugin, 'dnd', '', { ctx: hOff.ctx, session: grp })).replies[0]).toBe('string')
+    expect(typeof (await runCommand(plugin, 'init', '', { ctx: hOff.ctx, session: grp })).replies[0]).toBe('string')
+    expect(typeof (await runCommand(plugin, 'sc', '5/5 60', { ctx: hOff.ctx, session: grp })).replies[0]).toBe('string')
+    expect(typeof (await runCommand(plugin, 'pc', 'list', { ctx: hOff.ctx, session: grp })).replies[0]).toBe('string')
+
+    // 2. guild / guild_dm 场景即便启用按钮也自动降级纯文本
+    const warnSpy = vi.fn()
+    const hOn = await setupHarness(
+      { enable_buttons: true },
+      { logger: { debug: () => {}, info: () => {}, warn: warnSpy, error: () => {} } },
+    )
+    cleanups.push(hOn.close)
+    const guildOpt: MockSessionOptions = { scene: 'guild', targetId: 'ch-1', userId: 'u-g', userName: '频道玩家' }
+    const guildDmOpt: MockSessionOptions = { scene: 'guild_dm', targetId: 'gdm-btn', userId: 'u-g', userName: '频道私信' }
+
+    expect(typeof (await runCommand(plugin, 'dice', '', { ctx: hOn.ctx, session: guildOpt })).replies[0]).toBe('string')
+    expect(typeof (await runCommand(plugin, 'coc', '', { ctx: hOn.ctx, session: guildOpt })).replies[0]).toBe('string')
+    expect(typeof (await runCommand(plugin, 'dice', '', { ctx: hOn.ctx, session: guildDmOpt })).replies[0]).toBe('string')
+
+    // 3. 带键盘消息发送失败时，记录 warn 并自动重发纯文本回退
+    const fallbackSession = createMockSession({ scene: 'group', targetId: 'g-fb', userId: 'u-fb', userName: '回退玩家' })
+    const origReply = fallbackSession.reply.bind(fallbackSession)
+    const replySpy = vi.spyOn(fallbackSession, 'reply').mockImplementationOnce(async () => ({
+      ok: false,
+      status: 400,
+      code: 40054005,
+      error: 'keyboard rejected',
+      raw: null,
+    }))
+    replySpy.mockImplementation((msg) => origReply(msg))
+
+    await dispatchCommand({ session: fallbackSession, ctx: hOn.ctx }, 'dice', '')
+    expect(replySpy).toHaveBeenCalledTimes(2)
+    expect(typeof replySpy.mock.calls[0]![0]).toBe('object')
+    expect(typeof replySpy.mock.calls[1]![0]).toBe('string')
+    expect(fallbackSession.replies).toHaveLength(1)
+    expect(typeof fallbackSession.replies[0]).toBe('string')
+    expect(fallbackSession.replies[0]).toContain('TRPG 跑团骰娘 指令速查')
+    expect(warnSpy).toHaveBeenCalledWith(
+      '带按钮消息发送失败，自动回退纯文本',
+      expect.objectContaining({ status: 400, code: 40054005 }),
+    )
+
+    // 4. 高频核心指令始终返回纯文本 string（无 keyboard）
+    const freqOpt: MockSessionOptions = { scene: 'group', targetId: 'g-freq', userId: 'u-freq', userName: '高频玩家' }
+    await runCommand(plugin, 'st', '力量60 侦查70 san65', { ctx: hOn.ctx, session: freqOpt })
+    const highFreqReplies = [
+      (await runCommand(plugin, 'r', '1d100', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+      (await runCommand(plugin, 'rd', '100', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+      (await runCommand(plugin, 'rh', '1d100', { ctx: hOn.ctx, session: { ...freqOpt, scene: 'c2c' } })).replies[0],
+      (await runCommand(plugin, 'ra', '侦查', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+      (await runCommand(plugin, 'rc', '力量', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+      (await runCommand(plugin, 'st', '力量65', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+      (await runCommand(plugin, 'st', 'show', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+      (await runCommand(plugin, 'st', 'del 力量', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+      (await runCommand(plugin, 'st', 'clr', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+      (await runCommand(plugin, 'en', '侦查 70', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+      (await runCommand(plugin, 'ri', '15', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+      (await runCommand(plugin, 'sc', '1/2 60', { ctx: hOn.ctx, session: freqOpt })).replies[0],
+    ]
+    for (const r of highFreqReplies) {
+      expect(typeof r).toBe('string')
+    }
   })
 })

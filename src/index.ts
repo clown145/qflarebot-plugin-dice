@@ -1,5 +1,5 @@
 import { definePlugin, type CommandSpec, type PluginToolResult } from '@qqbot/sdk'
-import { dispatchCommand } from './handlers.js'
+import { BUTTON_HANDLERS, dispatchCommand } from './handlers.js'
 import {
   createDiceService,
   type CheckToolInput,
@@ -207,4 +207,6 @@ export default definePlugin<Config>({
       },
     },
   ],
+
+  buttons: BUTTON_HANDLERS,
 })

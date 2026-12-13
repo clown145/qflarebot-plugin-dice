@@ -114,7 +114,53 @@
     }
   ],
   "events": [],
-  "buttons": [],
+  "buttons": [
+    {
+      "id": "dice_roll_d100"
+    },
+    {
+      "id": "dice_coc_apply"
+    },
+    {
+      "id": "dice_coc_again"
+    },
+    {
+      "id": "dice_dnd_again"
+    },
+    {
+      "id": "dice_init_next"
+    },
+    {
+      "id": "dice_init_show"
+    },
+    {
+      "id": "dice_init_clr"
+    },
+    {
+      "id": "dice_ra_int"
+    },
+    {
+      "id": "dice_ti"
+    },
+    {
+      "id": "dice_pc_0"
+    },
+    {
+      "id": "dice_pc_1"
+    },
+    {
+      "id": "dice_pc_2"
+    },
+    {
+      "id": "dice_pc_3"
+    },
+    {
+      "id": "dice_pc_4"
+    },
+    {
+      "id": "dice_pc_5"
+    }
+  ],
   "cron": [],
   "routes": [],
   "hasMiddleware": false,
@@ -196,6 +242,12 @@
         "title": "允许群成员清空先攻",
         "description": "关闭后仅群主、群管理员或 Bot 管理员可执行 .init clr。",
         "default": true
+      },
+      "enable_buttons": {
+        "type": "boolean",
+        "title": "启用交互按钮",
+        "description": "在帮助卡、先攻面板、车卡结果、多卡列表与临时疯狂触发时附带快捷操作按钮；关闭后全部回复纯文本。",
+        "default": true
       }
     }
   },
@@ -205,7 +257,8 @@
     "max_dice_count": 100,
     "max_dice_sides": 10000,
     "max_rounds": 20,
-    "allow_member_clear_init": true
+    "allow_member_clear_init": true,
+    "enable_buttons": true
   },
   "tools": [
     {

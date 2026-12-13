@@ -307,7 +307,7 @@ export function parseSanCheckArgs(rawArgText: string): {
   }
 }
 
-interface SanCheckResult {
+export interface SanCheckResult {
   roll: number
   success: boolean
   initialSan: number
@@ -413,7 +413,7 @@ export function rollSummaryInsanity(rng: RandomIntFn = cryptoRandomInt): { index
   return { index, symptom: SUMMARY_INSANITY_TABLE[index - 1]!, hours: rng(1, 10) }
 }
 
-interface CocInvestigator {
+export interface CocInvestigator {
   str: number
   con: number
   siz: number
