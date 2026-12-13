@@ -40,6 +40,17 @@ export function clipButtonLabel(text: string, maxUnits = 10): string {
   return `${out}…`
 }
 
+/** QQ 客户端点击按钮后会切换为 visited_label；漏传会退成空串导致按钮文字变空白，统一显式填充 */
+function cbButton(label: string, data: string, opts: Parameters<typeof button.callback>[2] = {}): Button {
+  const text = clipButtonLabel(label)
+  return button.callback(text, data, { ...opts, visitedLabel: clipButtonLabel(opts.visitedLabel ?? text) })
+}
+
+function cmdButton(label: string, data: string, opts: Parameters<typeof button.command>[2] = {}): Button {
+  const text = clipButtonLabel(label)
+  return button.command(text, data, { ...opts, visitedLabel: clipButtonLabel(opts.visitedLabel ?? text) })
+}
+
 function escapeMarkdown(text: string): string {
   return text
     .replace(/[\r\n\u2028\u2029]+/g, ' ')
@@ -118,14 +129,14 @@ export function buildHelpCard(): OutgoingMessage {
     text,
     keyboard: keyboard([
       [
-        button.callback(clipButtonLabel('掷 1d100'), '1d100', { id: 'dice_roll_d100', style: 1 }),
-        button.callback(clipButtonLabel('COC车卡'), '1', { id: 'dice_coc_again', style: 1 }),
-        button.callback(clipButtonLabel('先攻列表'), 'show', { id: 'dice_init_show', style: 1 }),
+        cbButton('掷 1d100', '1d100', { id: 'dice_roll_d100', style: 1 }),
+        cbButton('COC车卡', '1', { id: 'dice_coc_again', style: 1 }),
+        cbButton('先攻列表', 'show', { id: 'dice_init_show', style: 1 }),
       ],
       [
-        button.command(clipButtonLabel('技能检定'), '.ra ', { style: 0 }),
-        button.command(clipButtonLabel('录角色卡'), '.st ', { style: 0 }),
-        button.command(clipButtonLabel('查看角色卡'), '.st show', { style: 0, enter: true }),
+        cmdButton('技能检定', '.ra ', { style: 0 }),
+        cmdButton('录角色卡', '.st ', { style: 0 }),
+        cmdButton('查看角色卡', '.st show', { style: 0, enter: true }),
       ],
     ]),
   }
@@ -152,8 +163,8 @@ export function buildCocCharGenCard(displayName: string, c: CocInvestigator): Ou
     text,
     keyboard: keyboard([
       [
-        button.callback(clipButtonLabel('导入当前卡'), encodeCocStats(c), { id: 'dice_coc_apply', style: 1 }),
-        button.callback(clipButtonLabel('再来一次'), '1', { id: 'dice_coc_again', style: 1 }),
+        cbButton('导入当前卡', encodeCocStats(c), { id: 'dice_coc_apply', style: 1 }),
+        cbButton('再来一次', '1', { id: 'dice_coc_again', style: 1 }),
       ],
     ]),
   }
@@ -176,7 +187,7 @@ export function buildDndCharGenCard(displayName: string, set: { stats: number[];
   return {
     markdown: { content: md },
     text,
-    keyboard: keyboard([[button.callback(clipButtonLabel('再来一次'), '1', { id: 'dice_dnd_again', style: 1 })]]),
+    keyboard: keyboard([[cbButton('再来一次', '1', { id: 'dice_dnd_again', style: 1 })]]),
   }
 }
 
@@ -194,7 +205,7 @@ export function buildInitPanelCard(
     return {
       markdown: { content: md },
       text: formatInitList(state),
-      keyboard: keyboard([[button.command(clipButtonLabel('加入先攻'), '.ri ', { style: 0 })]]),
+      keyboard: keyboard([[cmdButton('加入先攻', '.ri ', { style: 0 })]]),
     }
   }
 
@@ -213,11 +224,11 @@ export function buildInitPanelCard(
   })
 
   const row1: Button[] = [
-    button.callback(clipButtonLabel('下一行动'), 'next', { id: 'dice_init_next', style: 1 }),
-    button.callback(clipButtonLabel('刷新列表'), 'show', { id: 'dice_init_show', style: 1 }),
+    cbButton('下一行动', 'next', { id: 'dice_init_next', style: 1 }),
+    cbButton('刷新列表', 'show', { id: 'dice_init_show', style: 1 }),
   ]
 
-  const row2: Button[] = [button.command(clipButtonLabel('加入先攻'), '.ri ', { style: 0 })]
+  const row2: Button[] = [cmdButton('加入先攻', '.ri ', { style: 0 })]
 
   const clearModal = {
     content: '确定清空当前会话的先攻列表吗？',
@@ -225,10 +236,10 @@ export function buildInitPanelCard(
     cancel_text: '取消',
   }
   if (options.allowMemberClear) {
-    row2.push(button.callback(clipButtonLabel('清空先攻'), 'clr', { id: 'dice_init_clr', style: 3, modal: clearModal }))
+    row2.push(cbButton('清空先攻', 'clr', { id: 'dice_init_clr', style: 3, modal: clearModal }))
   } else if (options.botAdmins.length > 0) {
     row2.push(
-      button.callback(clipButtonLabel('清空先攻'), 'clr', {
+      cbButton('清空先攻', 'clr', {
         id: 'dice_init_clr',
         style: 3,
         permission: { type: 0, specify_user_ids: [...options.botAdmins] },
@@ -268,8 +279,8 @@ export function buildSanMadnessCard(displayName: string, res: SanCheckResult, sy
     text: formatSanCheckReply(displayName, res, syncedToCard),
     keyboard: keyboard([
       [
-        button.callback(clipButtonLabel('过灵感检定'), 'int', { id: 'dice_ra_int', style: 1 }),
-        button.callback(clipButtonLabel('抽临时疯狂'), 'ti', { id: 'dice_ti', style: 1 }),
+        cbButton('过灵感检定', 'int', { id: 'dice_ra_int', style: 1 }),
+        cbButton('抽临时疯狂', 'ti', { id: 'dice_ti', style: 1 }),
       ],
     ]),
   }
@@ -309,7 +320,7 @@ export function buildPcListCard(
   const switchButtons = cards.slice(0, PC_SWITCH_BUTTON_IDS.length).map((c, idx) => {
     const isActive = c.cardName === activeCard
     const label = clipButtonLabel(isActive ? `▶ ${c.cardName}` : c.cardName, 10)
-    return button.callback(label, `${userId}:${c.cardName}`, { id: PC_SWITCH_BUTTON_IDS[idx]!, style: 1 })
+    return cbButton(label, `${userId}:${c.cardName}`, { id: PC_SWITCH_BUTTON_IDS[idx]!, style: 1 })
   })
 
   return {

@@ -82,6 +82,9 @@ function assertValidQQCard(msg: OutgoingMessage | undefined): Button[][] {
       expect(btn.render_data.label.length).toBeGreaterThan(0)
       expect(btn.render_data.label.length).toBeLessThanOrEqual(10)
       expect(btn.render_data.label.isWellFormed()).toBe(true)
+      expect(btn.render_data.visited_label).toBeTruthy()
+      expect(btn.render_data.visited_label!.length).toBeLessThanOrEqual(10)
+      expect(btn.render_data.visited_label!.isWellFormed()).toBe(true)
       if (btn.action.type === 1) {
         expect(btn.id).toBeTruthy()
         expect(seenIds.has(btn.id!)).toBe(false)
